@@ -118,13 +118,28 @@ type Config struct {
 	// in ':' matches by prefix, so "keymgmt:use:" covers every per-key scope.
 	NoCacheScopes []string
 
-	// DisableKeyCache turns off caching of the X25519 seed derived from the
-	// password. With caching on, AuthPassword(ctx, nil, …) issues further
-	// tokens without the password and without a second PBKDF2 pass; the cost is
-	// that password-equivalent material stays in process memory until
-	// ClearKeys is called. A long-running process should cache the seed for the
-	// startup burst and drop it once the tokens it needs are in hand.
+	// DisableKeyCache turns off caching of the per-boot session secret
+	// (DEV-532). With caching on, a password login keeps
+	// K_s = X25519(user_sk, spk), the HMAC key of the auth eJWT for the
+	// device's current boot, and AuthPassword(ctx, nil, …) issues further
+	// tokens with it - without the password and without a second PBKDF2 pass.
+	// The password-derived seed itself is never kept. K_s is still a
+	// credential: until the device reboots (new spk), KeyCacheTTL passes or
+	// ClearKeys is called it mints tokens for any scope the password could.
 	DisableKeyCache bool
+
+	// KeyCacheTTL bounds the cached session secret to an absolute lifetime,
+	// counted from the password login that created it (DEV-532). Zero or
+	// negative sets no SDK limit: the secret lasts until the device's next boot
+	// or ClearKeys.
+	KeyCacheTTL time.Duration
+
+	// AllowPlainHTTPLogin permits password login - with the password or with a
+	// cached session secret - against an http:// base URL (DEV-532). By
+	// default it is refused with code "plain_http_login" before any request is
+	// sent. A token already in the JWT cache is still returned; remote auth
+	// and bearer calls are not affected.
+	AllowPlainHTTPLogin bool
 
 	// Logf, when set, receives a line per request and response. It is the only
 	// output the SDK produces — nothing is ever written to stdout or stderr.
@@ -139,13 +154,32 @@ type Client struct {
 	noCache    []string
 	cacheOff   bool
 	keyCache   bool
+	keyTTL     time.Duration // DEV-532
+	plainHTTP  bool          // DEV-532: AllowPlainHTTPLogin
 	logf       func(format string, v ...interface{})
 	httpClient *http.Client
 
 	mu     sync.Mutex
 	tokens []cachedToken
-	seed   []byte // X25519 seed derived from the password
-	seedID string // device eid the seed was derived for
+	sess   *sessionKey // DEV-532: per-boot session secret, replaces the cached seed
+}
+
+// sessionKey is the cached per-boot session secret (DEV-532):
+// ks = X25519(user_sk, spk), the HMAC key of the auth eJWT. It is valid only
+// for the device boot that issued spk and does not reveal user_sk.
+type sessionKey struct {
+	eid   string    // device eid of the challenge
+	spk   string    // device session public key (base64) of the challenge
+	iss   string    // user public key (base64), the eJWT iss claim
+	ks    []byte    // 32 B session secret
+	until time.Time // end of KeyCacheTTL; zero: no SDK limit
+}
+
+// wipe zeroes an entry that was never remembered (nil-safe). DEV-532
+func (s *sessionKey) wipe() {
+	if s != nil {
+		zeroBytes(s.ks)
+	}
 }
 
 // A cached token answers for every scope it holds (DEV-436): the device grants
@@ -173,13 +207,15 @@ func NewClient(hsmURL string, cfg Config) *Client {
 		timeout = 0
 	}
 	return &Client{
-		baseURL:  strings.TrimRight(hsmURL, "/"),
-		broker:   strings.TrimRight(broker, "/"),
-		timeout:  timeout,
-		noCache:  append([]string(nil), cfg.NoCacheScopes...),
-		cacheOff: cfg.DisableTokenCache,
-		keyCache: !cfg.DisableKeyCache,
-		logf:     cfg.Logf,
+		baseURL:   strings.TrimRight(hsmURL, "/"),
+		broker:    strings.TrimRight(broker, "/"),
+		timeout:   timeout,
+		noCache:   append([]string(nil), cfg.NoCacheScopes...),
+		cacheOff:  cfg.DisableTokenCache,
+		keyCache:  !cfg.DisableKeyCache,
+		keyTTL:    cfg.KeyCacheTTL,         // DEV-532
+		plainHTTP: cfg.AllowPlainHTTPLogin, // DEV-532
+		logf:      cfg.Logf,
 		httpClient: &http.Client{
 			Transport: &http.Transport{
 				TLSClientConfig: &tls.Config{InsecureSkipVerify: cfg.InsecureSkipVerify},
@@ -385,22 +421,31 @@ func checkScopes(scopes []string) error {
 	return nil
 }
 
-// ClearCache drops every cached JWT. The derived key, if any, is kept.
+// ClearCache drops every cached JWT. The cached per-boot session secret, if
+// any, is kept (DEV-532).
 func (c *Client) ClearCache() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.tokens = nil
 }
 
-// ClearKeys drops the cached derived key and every cached JWT. Call it on
-// logout, or once a long-running process holds the tokens it needs.
+// ClearKeys zeroes and drops the cached per-boot session secret (DEV-532) and
+// every cached JWT. Call it on logout, or once a long-running process holds
+// the tokens it needs.
 func (c *Client) ClearKeys() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.tokens = nil
-	zeroBytes(c.seed)
-	c.seed = nil
-	c.seedID = ""
+	c.dropSession()
+}
+
+// dropSession zeroes and drops the cached session secret (DEV-532). The
+// caller holds c.mu.
+func (c *Client) dropSession() {
+	if c.sess != nil {
+		zeroBytes(c.sess.ks)
+		c.sess = nil
+	}
 }
 
 // TokenExpiry returns the exp claim of a scoped token, or the zero time if it
@@ -515,10 +560,25 @@ func deriveX25519(password []byte, eid string) (seed []byte, pubKeyB64 string, e
 	return seed, base64.StdEncoding.EncodeToString(pubKeyBytes), nil
 }
 
+// sessionSecret computes the per-boot session secret K_s = X25519(seed, spk),
+// the HMAC key of the auth eJWT (DEV-532).
+func sessionSecret(seed []byte, devicePubKeyB64 string) ([]byte, error) {
+	spkBytes, err := base64.StdEncoding.DecodeString(devicePubKeyB64)
+	if err != nil {
+		return nil, fmt.Errorf("decode device public key: %w", err)
+	}
+	ks, err := curve25519.X25519(seed, spkBytes)
+	if err != nil {
+		return nil, fmt.Errorf("X25519 shared secret: %w", err)
+	}
+	return ks, nil
+}
+
 // buildEjwt constructs the eJWT used for password authentication.
 // Header: {"ecdh":"x25519","alg":"HS256","typ":"JWT"}
-// Signature: HMAC-SHA256(header.payload, X25519(seed, devicePubKey))
-func buildEjwt(seed []byte, devicePubKeyB64 string, payload map[string]interface{}) (string, error) {
+// Signature: HMAC-SHA256(header.payload, K_s), K_s = X25519(seed, devicePubKey)
+// DEV-532: takes K_s, so the same code signs with a fresh or a cached secret.
+func buildEjwt(ks []byte, payload map[string]interface{}) (string, error) {
 	hdrJSON, err := json.Marshal(map[string]string{"ecdh": "x25519", "alg": "HS256", "typ": "JWT"})
 	if err != nil {
 		return "", err
@@ -532,17 +592,7 @@ func buildEjwt(seed []byte, devicePubKeyB64 string, payload map[string]interface
 	bdy := base64.RawURLEncoding.EncodeToString(payloadJSON)
 	input := hdr + "." + bdy
 
-	spkBytes, err := base64.StdEncoding.DecodeString(devicePubKeyB64)
-	if err != nil {
-		return "", fmt.Errorf("decode device public key: %w", err)
-	}
-	sharedSecret, err := curve25519.X25519(seed, spkBytes)
-	if err != nil {
-		return "", fmt.Errorf("X25519 shared secret: %w", err)
-	}
-	defer zeroBytes(sharedSecret)
-
-	mac := hmac.New(sha256.New, sharedSecret)
+	mac := hmac.New(sha256.New, ks)
 	mac.Write([]byte(input))
 	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 
@@ -551,11 +601,18 @@ func buildEjwt(seed []byte, devicePubKeyB64 string, payload map[string]interface
 
 // AuthPassword authenticates with the local password and returns a scoped JWT.
 //
-// Pass password=nil to reuse the key derived by an earlier call — the second
-// and further scopes then need neither the password nor another PBKDF2 pass.
-// This requires Config.DisableKeyCache to be false (the default) and an earlier
-// successful call against the same device; otherwise it fails with code
-// "auth_password_required".
+// Pass password=nil to reuse the per-boot session secret cached by an earlier
+// call (DEV-532) — the second and further scopes then need neither the
+// password nor another PBKDF2 pass. This requires Config.DisableKeyCache to be
+// false (the default) and an earlier call with the password against the same
+// device in its current boot (same eid and spk), within Config.KeyCacheTTL;
+// otherwise the cached secret is dropped and the call fails with code
+// "auth_password_required". A call with a password always derives afresh and
+// replaces the cached secret.
+//
+// Against an http:// base URL a login is refused with code "plain_http_login"
+// unless Config.AllowPlainHTTPLogin is set (DEV-532); a token already in the
+// JWT cache is still returned.
 //
 // The caller owns password and is responsible for zeroing it; the SDK does not,
 // precisely so that it can be passed to several AuthPassword calls in a row.
@@ -580,6 +637,14 @@ func (c *Client) authPassword(ctx context.Context, password []byte, wire interfa
 	if jwt, ok := c.cacheFind(scopes); ok {
 		return jwt, nil
 	}
+	// DEV-532: neither the password's eJWT nor the cached secret's goes over
+	// plain http unless the caller opted in; refused before any request.
+	if !c.plainHTTP && strings.HasPrefix(strings.ToLower(c.baseURL), "http://") {
+		return "", &HemError{
+			Message: "password login over plain http is refused (Config.AllowPlainHTTPLogin)",
+			Code:    "plain_http_login",
+		}
+	}
 
 	var challenge struct {
 		EID string `json:"eid"`
@@ -592,11 +657,14 @@ func (c *Client) authPassword(ctx context.Context, password []byte, wire interfa
 		return "", err
 	}
 
-	seed, pubKeyB64, err := c.seedFor(password, challenge.EID)
+	ks, pubKeyB64, fresh, err := c.sessionFor(password, challenge.EID, challenge.SPK) // DEV-532
 	if err != nil {
 		return "", err
 	}
-	defer zeroBytes(seed)
+	// DEV-532: wipes it unless remembered below (fresh is nil then; a closure,
+	// so the variable is read at return, not now).
+	defer func() { fresh.wipe() }()
+	defer zeroBytes(ks)
 
 	iat := time.Now().Unix() - 5
 	payload := map[string]interface{}{
@@ -608,7 +676,7 @@ func (c *Client) authPassword(ctx context.Context, password []byte, wire interfa
 		"scope": wire,
 	}
 
-	ejwt, err := buildEjwt(seed, challenge.SPK, payload)
+	ejwt, err := buildEjwt(ks, payload) // DEV-532
 	if err != nil {
 		return "", err
 	}
@@ -622,49 +690,66 @@ func (c *Client) authPassword(ctx context.Context, password []byte, wire interfa
 	if resp.Token == "" {
 		return "", &HemError{Message: "no token in auth response", Code: "auth_failed"}
 	}
+	if fresh != nil { // DEV-532: remembered only once the device took it - a wrong password is not kept
+		c.mu.Lock()
+		c.dropSession()
+		c.sess, fresh = fresh, nil
+		c.mu.Unlock()
+	}
 	c.cacheStore(scopes, resp.Token)
 	return resp.Token, nil
 }
 
-// seedFor returns a private copy of the X25519 seed for the given device eid,
-// deriving it from the password when there is nothing usable in the cache.
+// sessionFor returns a private copy of the per-boot session secret
+// K_s = X25519(seed, spk) for the challenge (eid, spk) and the user public key
+// (base64) that goes into iss (DEV-532).
+//
+// With a password the seed is derived, used for K_s and the public key, and
+// zeroed at once; when caching is on, fresh is the entry to remember - the
+// caller stores it only after the device accepted the login. Without one the
+// cached entry is used only for the same eid and spk (the same device boot)
+// within KeyCacheTTL; otherwise it is zeroed and dropped.
+//
 // The copy is what makes ClearKeys safe to call while a request is in flight:
-// it wipes the cached seed without touching the one the request is signing with.
-func (c *Client) seedFor(password []byte, eid string) (seed []byte, pubKeyB64 string, err error) {
-	if c.keyCache {
-		c.mu.Lock()
-		var cached []byte
-		if c.seed != nil && c.seedID == eid {
-			cached = append([]byte(nil), c.seed...)
-		}
-		c.mu.Unlock()
-		if cached != nil {
-			pub, err := curve25519.X25519(cached, curve25519.Basepoint)
-			if err != nil {
-				zeroBytes(cached)
-				return nil, "", fmt.Errorf("X25519 public key derivation: %w", err)
-			}
-			return cached, base64.StdEncoding.EncodeToString(pub), nil
-		}
-	}
+// it wipes the cached secret without touching the one the request is signing
+// with.
+func (c *Client) sessionFor(password []byte, eid, spk string) (ks []byte, iss string, fresh *sessionKey, err error) {
 	if password == nil {
-		return nil, "", &HemError{
+		if c.keyCache {
+			c.mu.Lock()
+			s := c.sess
+			if s != nil && s.eid == eid && s.spk == spk && (s.until.IsZero() || time.Now().Before(s.until)) {
+				ks, iss = append([]byte(nil), s.ks...), s.iss
+			} else {
+				c.dropSession() // another device, a reboot or TTL over
+			}
+			c.mu.Unlock()
+			if ks != nil {
+				return ks, iss, nil, nil
+			}
+		}
+		return nil, "", nil, &HemError{
 			Message: "no cached key for this device: a password is required",
 			Code:    "auth_password_required",
 		}
 	}
 
-	seed, pubKeyB64, err = deriveX25519(password, eid)
+	seed, iss, err := deriveX25519(password, eid)
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
+	}
+	ks, err = sessionSecret(seed, spk)
+	zeroBytes(seed) // the seed is never kept
+	if err != nil {
+		return nil, "", nil, err
 	}
 	if c.keyCache {
-		c.mu.Lock()
-		zeroBytes(c.seed)
-		c.seed, c.seedID = append([]byte(nil), seed...), eid
-		c.mu.Unlock()
+		fresh = &sessionKey{eid: eid, spk: spk, iss: iss, ks: append([]byte(nil), ks...)}
+		if c.keyTTL > 0 {
+			fresh.until = time.Now().Add(c.keyTTL)
+		}
 	}
-	return seed, pubKeyB64, nil
+	return ks, iss, fresh, nil
 }
 
 // RemoteOpts tunes the mobile-push authentication flow.
