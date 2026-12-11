@@ -574,9 +574,27 @@ func newFakeHEM(t *testing.T) (*fakeHEM, string) {
 	return h, srv.URL
 }
 
-// serveOther answers the bearer calls the DEV-535 tests make. The caller
-// holds h.mu.
+// serveOther answers the bearer calls the DEV-535 tests make, and the broker
+// (the same server stands in for it). The caller holds h.mu.
 func (h *fakeHEM) serveOther(w http.ResponseWriter, r *http.Request) {
+	var body map[string]interface{}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	switch {
+	case r.URL.Path == "/notify/session":
+		io.WriteString(w, `{"epk":"EPK-`+h.eid+`"}`)
+		return
+	case r.URL.Path == "/notify/subscribers/test":
+		if body["pid"] == "GONE" {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		if body["mac"] != "MAC" || body["epk"] != "EPK-"+h.eid || body["eid"] != h.eid {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		io.WriteString(w, `{"sent":true}`)
+		return
+	}
 	if r.URL.Path == "/api/keymgmt/search" && r.Header.Get("Authorization") == "" {
 		io.WriteString(w, `{"total":0,"listed":0,"list":[]}`) // anonymous
 		return
@@ -587,6 +605,10 @@ func (h *fakeHEM) serveOther(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
+	case r.URL.Path == "/api/system/config":
+		io.WriteString(w, `{"eid":"`+h.eid+`"}`)
+	case r.URL.Path == "/api/auth/ext/mac":
+		io.WriteString(w, `{"nonce":"N","mac":"MAC","eid":"`+h.eid+`"}`)
 	case strings.HasPrefix(r.URL.Path, "/api/keymgmt/list/"), r.URL.Path == "/api/keymgmt/search":
 		io.WriteString(w, `{"total":1,"listed":1,"list":[{"kid":"ab","type":"ED25519"}]}`)
 	case strings.HasPrefix(r.URL.Path, "/api/keymgmt/get/"):
@@ -1156,4 +1178,32 @@ func TestAuthRemoteTTL(t *testing.T) {
 	if len(ctxs) != 2 {
 		t.Error("a bad TTL reached the device")
 	}
+}
+
+func TestTestExtAuth(t *testing.T) {
+	h, url := newFakeHEM(t)
+	c := NewClient(url, Config{AllowPlainHTTPLogin: true, Broker: url})
+	ctx := context.Background()
+	tok, err := c.AuthPassword(ctx, []byte("pw"), "system:config", 300)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, sent, err := c.TestExtAuth(ctx, tok, "PID9", "")
+	if err != nil || !sent || !eightDigits(code) {
+		t.Fatalf("TestExtAuth: %q %v %v", code, sent, err)
+	}
+	if code, sent, err := c.TestExtAuth(ctx, AutoToken, "PID9", "00001234"); err != nil || !sent || code != "00001234" {
+		t.Errorf("with a code: %q %v %v", code, sent, err)
+	}
+	var paths []string
+	for _, e := range h.log {
+		paths = append(paths, e.method+" "+e.path)
+	}
+	if want := "GET /api/system/config POST /notify/session POST /api/auth/ext/mac POST /notify/subscribers/test"; !strings.Contains(strings.Join(paths, " "), want) {
+		t.Errorf("requests %v", paths)
+	}
+	_, _, err = c.TestExtAuth(ctx, tok, "PID9", "1234")
+	wantCode(t, err, "bad_input")
+	_, _, err = c.TestExtAuth(ctx, tok, "GONE", "")
+	wantCode(t, err, "http_409")
 }

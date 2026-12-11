@@ -25,6 +25,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
@@ -32,6 +33,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"strconv"
 	"strings"
@@ -625,6 +627,7 @@ const useScope = "keymgmt:use:"
 // token holding one of them serves the call; with none cached the FIRST is
 // asked for. useScope stands for keymgmt:use:<kid>.
 var requiredScopes = map[string][]string{
+	"TestExtAuth":   {"system:config", "auth:ext:pair"},
 	"CreateKey":     {"keymgmt:gen"},
 	"ImportKey":     {"keymgmt:imp"},
 	"UpdateKey":     {"keymgmt:upd"},
@@ -1218,6 +1221,92 @@ func (c *Client) authRemote(ctx context.Context, wire interface{}, scopes []stri
 	}
 	c.cacheStore(scopes, tokenResp.Token, reqCtx)
 	return tokenResp.Token, nil
+}
+
+// -- Mobile authenticators ---------------------------------------------------
+
+// extAuthMac is what authenticates this device to the broker for the
+// subscriber calls: the device's eid, a broker session for an ephemeral key,
+// and POST /api/auth/ext/mac over that key - {nonce, mac, eid, epk}. It proves
+// that whoever asks holds a system:config (or auth:ext:pair) token, and the
+// broker answers for that device only.
+func (c *Client) extAuthMac(ctx context.Context, token string) (map[string]interface{}, error) {
+	var config struct {
+		EID string `json:"eid"`
+	}
+	if err := c.req(ctx, "GET", c.baseURL+"/api/system/config", nil, token, &config); err != nil {
+		return nil, err
+	}
+	if config.EID == "" {
+		return nil, &HemError{Message: "no eid in device config", Code: "ext_register_error"}
+	}
+	var session struct {
+		EPK string `json:"epk"`
+	}
+	if err := c.req(ctx, "POST", c.broker+"/notify/session", map[string]string{"eid": config.EID}, "", &session); err != nil {
+		return nil, err
+	}
+	if session.EPK == "" {
+		return nil, &HemError{Message: "no epk from broker", Code: "broker_error"}
+	}
+	mac := map[string]interface{}{}
+	if err := c.req(ctx, "POST", c.baseURL+"/api/auth/ext/mac", map[string]string{"epk": session.EPK}, token, &mac); err != nil {
+		return nil, err
+	}
+	mac["epk"] = session.EPK
+	return mac, nil
+}
+
+// TestExtAuth is a connection test: the broker pushes eight digits to one
+// paired phone (pid, as the broker lists it) and the Authenticator shows
+// them, so a person can compare the two screens. Nothing is asked of the
+// phone and nothing changes. code is the eight digits; "" draws them at
+// random. It returns the code sent and whether the broker handed it to FCM.
+//
+// Errors: "bad_input" for a code that is not eight digits; http_409 when FCM
+// no longer knows the phone (pair it again), http_429 for a second test of
+// the same phone within a minute, http_502 when FCM failed.
+// Scope: system:config or auth:ext:pair
+func (c *Client) TestExtAuth(ctx context.Context, token, pid, code string) (string, bool, error) {
+	if code == "" {
+		n, err := rand.Int(rand.Reader, big.NewInt(100_000_000))
+		if err != nil {
+			return "", false, err
+		}
+		code = fmt.Sprintf("%08d", n.Int64())
+	}
+	if !eightDigits(code) {
+		return "", false, &HemError{Message: "the test code is eight digits", Code: "bad_input"}
+	}
+	token, err := c.auto(ctx, token, "TestExtAuth", "") // DEV-535
+	if err != nil {
+		return "", false, err
+	}
+	mac, err := c.extAuthMac(ctx, token)
+	if err != nil {
+		return "", false, err
+	}
+	mac["pid"] = pid
+	mac["code"] = code
+	var resp struct {
+		Sent bool `json:"sent"`
+	}
+	if err := c.req(ctx, "POST", c.broker+"/notify/subscribers/test", mac, "", &resp); err != nil {
+		return "", false, err
+	}
+	return code, resp.Sent, nil
+}
+
+func eightDigits(s string) bool {
+	if len(s) != 8 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // -- Key management ----------------------------------------------------------
