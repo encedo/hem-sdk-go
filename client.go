@@ -33,6 +33,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -219,10 +220,14 @@ func (s *sessionKey) wipe() {
 // [keymgmt:use:<kid>, keymgmt:get] also serves a later keymgmt:get. What it
 // holds is read from the token itself - a phone may approve less than was
 // asked.
+//
+// ctx is the token's context (AuthRemote's ttl=<s>): a token is served only to
+// a call asking with the same one, so a call with none never gets it.
 type cachedToken struct {
 	scopes []string
 	jwt    string
 	exp    time.Time
+	ctx    string
 }
 
 // NewClient creates a client for the HEM at hsmURL.
@@ -407,7 +412,9 @@ func (c *Client) cacheable(scopes []string) bool {
 	return true
 }
 
-func (c *Client) cacheFind(wanted []string) (string, bool) {
+// cacheFind returns a cached token holding every wanted scope, issued with
+// the same ctx ("" for none).
+func (c *Client) cacheFind(wanted []string, ctx string) (string, bool) {
 	if !c.cacheable(wanted) {
 		return "", false
 	}
@@ -415,14 +422,14 @@ func (c *Client) cacheFind(wanted []string) (string, bool) {
 	defer c.mu.Unlock()
 	c.cachePurge()
 	for _, t := range c.tokens {
-		if coversAll(t.scopes, wanted) {
+		if t.ctx == ctx && coversAll(t.scopes, wanted) {
 			return t.jwt, true
 		}
 	}
 	return "", false
 }
 
-func (c *Client) cacheStore(requested []string, jwt string) {
+func (c *Client) cacheStore(requested []string, jwt, ctx string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	// DEV-535: a token just issued shows the device's current boot as well as
@@ -436,7 +443,7 @@ func (c *Client) cacheStore(requested []string, jwt string) {
 		return
 	}
 	c.cachePurge()
-	c.tokens = append(c.tokens, cachedToken{scopes: granted, jwt: jwt, exp: jwtExp(jwt)})
+	c.tokens = append(c.tokens, cachedToken{scopes: granted, jwt: jwt, exp: jwtExp(jwt), ctx: ctx})
 }
 
 // dropToken removes one token from the cache. The caller holds c.mu.
@@ -670,7 +677,7 @@ func (c *Client) auto(ctx context.Context, token, method, kid string) (string, e
 	}
 	c.bootCheck(ctx)
 	for _, scope := range alternatives {
-		if hit, ok := c.cacheFind([]string{scope}); ok {
+		if hit, ok := c.cacheFind([]string{scope}, ""); ok {
 			c.mu.Lock()
 			c.pick(hit, alternatives)
 			c.mu.Unlock()
@@ -923,7 +930,7 @@ func (c *Client) authPassword(ctx context.Context, password []byte, wire interfa
 		return "", err
 	}
 	c.bootCheck(ctx) // DEV-535: never a token of the device's previous boot
-	if jwt, ok := c.cacheFind(scopes); ok {
+	if jwt, ok := c.cacheFind(scopes, ""); ok {
 		return jwt, nil
 	}
 	// DEV-532: neither the password's eJWT nor the cached secret's goes over
@@ -991,7 +998,7 @@ func (c *Client) authPassword(ctx context.Context, password []byte, wire interfa
 		c.sess, fresh = fresh, nil
 		c.mu.Unlock()
 	}
-	c.cacheStore(scopes, resp.Token)
+	c.cacheStore(scopes, resp.Token, "")
 	return resp.Token, nil
 }
 
@@ -1076,6 +1083,25 @@ type RemoteOpts struct {
 	// OnPending, when set, is called before every poll. The SDK writes nothing
 	// itself — this is where a CLI prints "waiting for confirmation".
 	OnPending func()
+	// TTL is how long the token should live, whole seconds from 60 s to 12 h,
+	// sent as ttl=<s> in the request's ctx: the Authenticator starts its
+	// period choice there (15 min without it) and the person may choose
+	// another. The device has no field for it and cuts any token at 12 h.
+	// Zero sends none. A token asked for with a TTL is cached for calls with
+	// the same TTL only - the ctx is part of the token.
+	TTL time.Duration
+}
+
+// remoteCtx is the ctx of a remote request: ttl=<s> when a TTL is asked for,
+// else "" (nothing sent).
+func remoteCtx(ttl time.Duration) (string, error) {
+	if ttl == 0 {
+		return "", nil
+	}
+	if ttl%time.Second != 0 || ttl < time.Minute || ttl > 12*time.Hour {
+		return "", &HemError{Message: "AuthRemote: TTL is a whole number of seconds, 60..43200", Code: "invalid_arg"}
+	}
+	return "ttl=" + strconv.FormatInt(int64(ttl/time.Second), 10), nil
 }
 
 // AuthRemote authenticates via a mobile push notification and returns a scoped
@@ -1098,8 +1124,12 @@ func (c *Client) authRemote(ctx context.Context, wire interface{}, scopes []stri
 	if err := checkScopes(scopes); err != nil {
 		return "", err
 	}
+	reqCtx, err := remoteCtx(opts.TTL)
+	if err != nil {
+		return "", err
+	}
 	c.bootCheck(ctx) // DEV-535
-	if jwt, ok := c.cacheFind(scopes); ok {
+	if jwt, ok := c.cacheFind(scopes, reqCtx); ok {
 		return jwt, nil
 	}
 	pollInterval := opts.PollInterval
@@ -1119,6 +1149,9 @@ func (c *Client) authRemote(ctx context.Context, wire interface{}, scopes []stri
 
 	// Step 2: request auth from the device (full session data + scope)
 	session["scope"] = wire
+	if reqCtx != "" {
+		session["ctx"] = reqCtx
+	}
 	var challenge map[string]interface{}
 	if err := c.req(ctx, "POST", c.baseURL+"/api/auth/ext/request", session, "", &challenge); err != nil {
 		return "", err
@@ -1183,7 +1216,7 @@ func (c *Client) authRemote(ctx context.Context, wire interface{}, scopes []stri
 	if tokenResp.Token == "" {
 		return "", &HemError{Message: "no token in ext/token response", Code: "auth_failed"}
 	}
-	c.cacheStore(scopes, tokenResp.Token)
+	c.cacheStore(scopes, tokenResp.Token, reqCtx)
 	return tokenResp.Token, nil
 }
 

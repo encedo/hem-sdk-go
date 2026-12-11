@@ -194,22 +194,22 @@ func TestTokenCacheCoversGrantedScopes(t *testing.T) {
 	c := NewClient("https://hem.invalid", Config{})
 	exp := time.Now().Add(time.Hour).Unix()
 	jwt := fakeJWT(map[string]interface{}{"exp": exp, "scope": []string{"keymgmt:use:ab", "keymgmt:get"}})
-	c.cacheStore([]string{"keymgmt:use:ab", "keymgmt:get", "keymgmt:search"}, jwt)
+	c.cacheStore([]string{"keymgmt:use:ab", "keymgmt:get", "keymgmt:search"}, jwt, "")
 
 	for _, want := range [][]string{{"keymgmt:get"}, {"keymgmt:use:ab"}, {"keymgmt:get", "keymgmt:use:ab"}} {
-		if got, ok := c.cacheFind(want); !ok || got != jwt {
+		if got, ok := c.cacheFind(want, ""); !ok || got != jwt {
 			t.Errorf("%v not served from the cache", want)
 		}
 	}
-	if _, ok := c.cacheFind([]string{"keymgmt:search"}); ok {
+	if _, ok := c.cacheFind([]string{"keymgmt:search"}, ""); ok {
 		t.Error("a scope the phone did not approve was served from the cache")
 	}
-	if _, ok := c.cacheFind([]string{"keymgmt:get", "keymgmt:del"}); ok {
+	if _, ok := c.cacheFind([]string{"keymgmt:get", "keymgmt:del"}, ""); ok {
 		t.Error("a partial match was served")
 	}
 
-	c.cacheStore([]string{"keymgmt:del"}, fakeJWT(map[string]interface{}{"exp": time.Now().Add(-time.Minute).Unix(), "scope": "keymgmt:del"}))
-	if _, ok := c.cacheFind([]string{"keymgmt:del"}); ok {
+	c.cacheStore([]string{"keymgmt:del"}, fakeJWT(map[string]interface{}{"exp": time.Now().Add(-time.Minute).Unix(), "scope": "keymgmt:del"}), "")
+	if _, ok := c.cacheFind([]string{"keymgmt:del"}, ""); ok {
 		t.Error("an expired token was served")
 	}
 }
@@ -217,8 +217,8 @@ func TestTokenCacheCoversGrantedScopes(t *testing.T) {
 func TestNoCacheScopesInsideAnArray(t *testing.T) {
 	c := NewClient("https://hem.invalid", Config{NoCacheScopes: []string{"keymgmt:use:"}})
 	jwt := fakeJWT(map[string]interface{}{"exp": time.Now().Add(time.Hour).Unix(), "scope": []string{"keymgmt:use:ab", "keymgmt:get"}})
-	c.cacheStore([]string{"keymgmt:use:ab", "keymgmt:get"}, jwt)
-	if _, ok := c.cacheFind([]string{"keymgmt:get"}); ok {
+	c.cacheStore([]string{"keymgmt:use:ab", "keymgmt:get"}, jwt, "")
+	if _, ok := c.cacheFind([]string{"keymgmt:get"}, ""); ok {
 		t.Error("a token holding a no-cache scope was cached")
 	}
 }
@@ -441,14 +441,14 @@ func TestTokenCacheHonoursNoCacheScopes(t *testing.T) {
 	jwt := "h." + base64.RawURLEncoding.EncodeToString([]byte(`{"exp":`+
 		strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10)+`}`)) + ".s"
 
-	c.cacheStore([]string{"keymgmt:list"}, jwt)
-	c.cacheStore([]string{"keymgmt:use:abcd"}, jwt)
+	c.cacheStore([]string{"keymgmt:list"}, jwt, "")
+	c.cacheStore([]string{"keymgmt:use:abcd"}, jwt, "")
 
-	if _, ok := c.cacheFind([]string{"keymgmt:list"}); !ok {
+	if _, ok := c.cacheFind([]string{"keymgmt:list"}, ""); !ok {
 		t.Error("keymgmt:list should be cached")
 	}
 	// A trailing ':' in NoCacheScopes matches by prefix, covering every KID.
-	if _, ok := c.cacheFind([]string{"keymgmt:use:abcd"}); ok {
+	if _, ok := c.cacheFind([]string{"keymgmt:use:abcd"}, ""); ok {
 		t.Error("keymgmt:use:* must not be cached")
 	}
 }
@@ -458,8 +458,8 @@ func TestTokenCacheDropsExpired(t *testing.T) {
 	expired := "h." + base64.RawURLEncoding.EncodeToString([]byte(`{"exp":`+
 		strconv.FormatInt(time.Now().Add(-time.Minute).Unix(), 10)+`}`)) + ".s"
 
-	c.cacheStore([]string{"keymgmt:list"}, expired)
-	if _, ok := c.cacheFind([]string{"keymgmt:list"}); ok {
+	c.cacheStore([]string{"keymgmt:list"}, expired, "")
+	if _, ok := c.cacheFind([]string{"keymgmt:list"}, ""); ok {
 		t.Error("an expired token must not be served from the cache")
 	}
 }
@@ -766,7 +766,7 @@ func TestPlainHTTPLoginRefused(t *testing.T) {
 	}
 
 	jwt := fakeJWT(map[string]interface{}{"exp": time.Now().Add(time.Hour).Unix(), "scope": "keymgmt:list"})
-	c.cacheStore([]string{"keymgmt:list"}, jwt)
+	c.cacheStore([]string{"keymgmt:list"}, jwt, "")
 	if got, err := c.AuthPassword(ctx, nil, "keymgmt:list", 300); err != nil || got != jwt {
 		t.Errorf("cached token not returned: %v", err)
 	}
@@ -1106,4 +1106,54 @@ func TestChallenge403HandsOverToAuthorize(t *testing.T) {
 	h.mu.Unlock()
 	_, err := NewClient(url, Config{AllowPlainHTTPLogin: true}).AuthPassword(ctx, []byte("pw"), "keymgmt:get", 300)
 	wantCode(t, err, "http_403")
+}
+
+// AuthRemote TTL: the period asked for goes in ctx as ttl=<s>.
+func TestAuthRemoteTTL(t *testing.T) {
+	var ctxs []interface{}
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]interface{}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch r.URL.Path {
+		case "/notify/session":
+			io.WriteString(w, `{"epk":"x"}`)
+		case "/api/auth/ext/request":
+			ctxs = append(ctxs, body["ctx"])
+			io.WriteString(w, `{"authreq":"r"}`)
+		case "/notify/event/new":
+			io.WriteString(w, `{"eventid":"e1"}`)
+		case "/notify/event/check/e1":
+			io.WriteString(w, `{"authreply":"ok"}`)
+		case "/api/auth/ext/token":
+			io.WriteString(w, `{"token":"`+fakeJWT(map[string]interface{}{"exp": time.Now().Add(time.Hour).Unix(), "scope": "keymgmt:get"})+`"}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	srvURL = srv.URL
+	c := NewClient(srvURL, Config{Broker: srvURL})
+	ctx := context.Background()
+	opts := RemoteOpts{PollInterval: time.Millisecond, TTL: time.Hour}
+	if _, err := c.AuthRemote(ctx, "keymgmt:get", opts); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.AuthRemote(ctx, "keymgmt:get", opts); err != nil { // cached for the same ttl
+		t.Fatal(err)
+	}
+	if _, err := c.AuthRemote(ctx, "keymgmt:get", RemoteOpts{PollInterval: time.Millisecond}); err != nil {
+		t.Fatal(err)
+	}
+	if len(ctxs) != 2 || ctxs[0] != "ttl=3600" || ctxs[1] != nil {
+		t.Errorf("ctx sent = %v, want ttl=3600 once, then none (another ctx is another token)", ctxs)
+	}
+	if _, ok := c.cacheFind([]string{"keymgmt:get"}, "ttl=3600"); !ok {
+		t.Error("the ttl token is not cached under its ctx")
+	}
+	for _, bad := range []time.Duration{59 * time.Second, 43201 * time.Second, 1500 * time.Millisecond, -time.Minute} {
+		_, err := c.AuthRemote(ctx, "keymgmt:list", RemoteOpts{TTL: bad})
+		wantCode(t, err, "invalid_arg")
+	}
+	if len(ctxs) != 2 {
+		t.Error("a bad TTL reached the device")
+	}
 }
