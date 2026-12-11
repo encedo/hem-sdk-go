@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -504,6 +505,21 @@ type fakeHEM struct {
 	requests int
 	auths    []string // every eJWT received
 	userIss  string   // when set: the only iss accepted (the configured userkey)
+	// DEV-535: one device boot. A reboot gives a new spk and refuses every
+	// token issued before it (401), as the firmware does.
+	boot       int
+	clockUnset bool       // the login challenge is refused with 403, as after a boot until the check-in
+	log        []logEntry // every request, in order
+}
+
+type logEntry struct{ method, path, auth string }
+
+// staleOrNone reports a request whose token is missing or of another boot.
+// The caller holds h.mu.
+func (h *fakeHEM) staleOrNone(r *http.Request) bool {
+	var claims struct{ Boot int }
+	tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	return tok == "" || !jwtClaims(tok, &claims) || claims.Boot != h.boot
 }
 
 func newFakeHEM(t *testing.T) (*fakeHEM, string) {
@@ -514,8 +530,14 @@ func newFakeHEM(t *testing.T) (*fakeHEM, string) {
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		h.requests++
+		h.log = append(h.log, logEntry{r.Method, r.URL.Path, r.Header.Get("Authorization")})
 		if r.URL.Path != "/api/auth/token" {
-			w.WriteHeader(http.StatusNotFound)
+			h.serveOther(w, r)
+			return
+		}
+		if h.clockUnset {
+			w.WriteHeader(http.StatusForbidden)
+			io.WriteString(w, `{"error":"the clock is not set"}`)
 			return
 		}
 		if r.Method == "GET" {
@@ -546,10 +568,32 @@ func newFakeHEM(t *testing.T) (*fakeHEM, string) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		io.WriteString(w, `{"token":"`+fakeJWT(map[string]interface{}{"exp": time.Now().Add(time.Hour).Unix(), "scope": claims.Scope})+`"}`)
+		io.WriteString(w, `{"token":"`+fakeJWT(map[string]interface{}{"exp": time.Now().Add(time.Hour).Unix(), "scope": claims.Scope, "boot": h.boot})+`"}`)
 	}))
 	t.Cleanup(srv.Close)
 	return h, srv.URL
+}
+
+// serveOther answers the bearer calls the DEV-535 tests make. The caller
+// holds h.mu.
+func (h *fakeHEM) serveOther(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/api/keymgmt/search" && r.Header.Get("Authorization") == "" {
+		io.WriteString(w, `{"total":0,"listed":0,"list":[]}`) // anonymous
+		return
+	}
+	if h.staleOrNone(r) {
+		w.WriteHeader(http.StatusUnauthorized)
+		io.WriteString(w, `{"error":"token of another boot"}`)
+		return
+	}
+	switch {
+	case strings.HasPrefix(r.URL.Path, "/api/keymgmt/list/"), r.URL.Path == "/api/keymgmt/search":
+		io.WriteString(w, `{"total":1,"listed":1,"list":[{"kid":"ab","type":"ED25519"}]}`)
+	case strings.HasPrefix(r.URL.Path, "/api/keymgmt/get/"):
+		io.WriteString(w, `{"pubkey":"`+b64("pub")+`","type":"ED25519"}`)
+	default:
+		w.WriteHeader(http.StatusNotFound)
+	}
 }
 
 // reboot gives the device a new session key pair, as a power cycle does.
@@ -565,6 +609,7 @@ func (h *fakeHEM) reboot(t *testing.T) {
 	}
 	h.mu.Lock()
 	h.spkPriv, h.spk = priv, base64.StdEncoding.EncodeToString(pub)
+	h.boot++
 	h.mu.Unlock()
 }
 
@@ -760,4 +805,305 @@ func TestHemErrorWithoutABodyIsUnchanged(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "HTTP 403") {
 		t.Errorf("got: %v", err)
 	}
+}
+
+// -- DEV-535: the SDK picks the token ------------------------------------------
+
+// lastAuthScope is the scope claim of the last eJWT the device received.
+func (h *fakeHEM) lastAuthScope(t *testing.T) interface{} {
+	t.Helper()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var claims struct{ Scope interface{} }
+	if len(h.auths) == 0 || !jwtClaims(h.auths[len(h.auths)-1], &claims) {
+		t.Fatal("no eJWT received")
+	}
+	return claims.Scope
+}
+
+func (h *fakeHEM) logins() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.auths)
+}
+
+func TestRequiredScopesNameClientMethods(t *testing.T) {
+	typ := reflect.TypeOf(&Client{})
+	for name := range requiredScopes {
+		m, ok := typ.MethodByName(name)
+		if !ok {
+			t.Errorf("%s is not a method of Client", name)
+			continue
+		}
+		// Every listed method takes (ctx, token string, ...).
+		if m.Type.NumIn() < 3 || m.Type.In(2).Kind() != reflect.String {
+			t.Errorf("%s takes no token", name)
+		}
+		for _, s := range RequiredScopes(name, "K9") {
+			if checkScopes([]string{s}) != nil || strings.HasSuffix(s, ":") {
+				t.Errorf("%s: scope %q", name, s)
+			}
+		}
+	}
+	if got := RequiredScopes("ECDH", "K9"); len(got) != 1 || got[0] != "keymgmt:use:K9" {
+		t.Errorf("ECDH: %v", got)
+	}
+	if got := RequiredScopes("GetPubKey", "K9"); strings.Join(got, " ") != "keymgmt:get keymgmt:gen keymgmt:use:K9" {
+		t.Errorf("GetPubKey: %v", got)
+	}
+	if RequiredScopes("GetVersion", "") != nil {
+		t.Error("a method without a token has scopes")
+	}
+	// The table is not handed out: changing the result changes nothing.
+	RequiredScopes("ListKeys", "")[0] = "x"
+	if RequiredScopes("ListKeys", "")[0] != "keymgmt:list" {
+		t.Error("RequiredScopes returned the table itself")
+	}
+}
+
+func TestAutoTokenUsesAnyCachedScope(t *testing.T) {
+	h, url := newFakeHEM(t)
+	c := NewClient(url, Config{AllowPlainHTTPLogin: true})
+	ctx := context.Background()
+	if _, err := c.AuthPassword(ctx, []byte("pw"), "keymgmt:gen", 300); err != nil {
+		t.Fatal(err)
+	}
+	logins := h.logins()
+	info, err := c.GetPubKey(ctx, AutoToken, "ab") // keymgmt:get, keymgmt:gen or keymgmt:use:ab
+	if err != nil || string(info.PubKey) != "pub" {
+		t.Fatalf("GetPubKey: %+v %v", info, err)
+	}
+	if h.logins() != logins {
+		t.Error("a login although the keymgmt:gen token serves the call")
+	}
+	if a := h.log[len(h.log)-1].auth; !strings.HasPrefix(a, "Bearer ") || strings.Contains(a, AutoToken) {
+		t.Errorf("auth = %q", a)
+	}
+}
+
+func TestAutoTokenObtainsFirstScopeWithRememberedPassword(t *testing.T) {
+	h, url := newFakeHEM(t)
+	c := NewClient(url, Config{AllowPlainHTTPLogin: true})
+	ctx := context.Background()
+	if _, err := c.AuthPassword(ctx, []byte("pw"), "keymgmt:list", 300); err != nil {
+		t.Fatal(err)
+	}
+	logins := h.logins()
+	if _, err := c.GetPubKey(ctx, AutoToken, "ab"); err != nil {
+		t.Fatal(err)
+	}
+	if h.logins() != logins+1 || h.lastAuthScope(t) != "keymgmt:get" {
+		t.Errorf("logins %d -> %d, scope %v: want one more, for the first scope", logins, h.logins(), h.lastAuthScope(t))
+	}
+}
+
+func TestAutoTokenAsksAuthorize(t *testing.T) {
+	_, url := newFakeHEM(t)
+	ctx := context.Background()
+	var asked []string
+	var c *Client
+	c = NewClient(url, Config{AllowPlainHTTPLogin: true, DisableKeyCache: true,
+		Authorize: func(ctx context.Context, scope string) (string, error) {
+			asked = append(asked, scope)
+			return c.AuthPassword(ctx, []byte("pw"), scope, 300)
+		}})
+	if page, err := c.ListKeys(ctx, AutoToken, ListOpts{}); err != nil || len(page.Keys) != 1 {
+		t.Fatalf("ListKeys: %+v %v", page, err)
+	}
+	if _, err := c.ListKeys(ctx, AutoToken, ListOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(asked, " ") != "keymgmt:list" {
+		t.Errorf("asked %v, want keymgmt:list once (cached the second time)", asked)
+	}
+
+	_, err := NewClient(url, Config{AllowPlainHTTPLogin: true}).ListKeys(ctx, AutoToken, ListOpts{})
+	wantCode(t, err, "auth_password_required")
+	empty := NewClient(url, Config{AllowPlainHTTPLogin: true,
+		Authorize: func(context.Context, string) (string, error) { return "", nil }})
+	_, err = empty.ListKeys(ctx, AutoToken, ListOpts{})
+	wantCode(t, err, "auth_password_required")
+}
+
+// A token passed is used as it is, and "" is still no token: an anonymous
+// search stays anonymous, whatever the SDK could pick.
+func TestTokenPassedOrNone(t *testing.T) {
+	h, url := newFakeHEM(t)
+	c := NewClient(url, Config{AllowPlainHTTPLogin: true,
+		Authorize: func(context.Context, string) (string, error) { t.Error("Authorize asked"); return "", nil }})
+	ctx := context.Background()
+	if _, err := c.AuthPassword(ctx, []byte("pw"), "keymgmt:search", 300); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.SearchKeysAll(ctx, "", []byte("WG:if:"), SearchOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if a := h.log[len(h.log)-1]; a.path != "/api/keymgmt/search" || a.auth != "" {
+		t.Errorf("anonymous search sent %+v", a)
+	}
+	_, _ = c.ListKeys(ctx, "explicit", ListOpts{})
+	if a := h.log[len(h.log)-1].auth; a != "Bearer explicit" {
+		t.Errorf("auth = %q", a)
+	}
+}
+
+// The way hem-ssh-agent holds a client: no token cache, the password
+// remembered. A picked token is used for its call and not kept.
+func TestAutoTokenWithoutTokenCache(t *testing.T) {
+	h, url := newFakeHEM(t)
+	c := NewClient(url, Config{AllowPlainHTTPLogin: true, DisableTokenCache: true})
+	ctx := context.Background()
+	if _, err := c.AuthPassword(ctx, []byte("pw"), "keymgmt:list", 300); err != nil {
+		t.Fatal(err)
+	}
+	logins := h.logins()
+	if _, err := c.ListKeysAll(ctx, AutoToken, false); err != nil {
+		t.Fatal(err)
+	}
+	if h.logins() != logins+1 || len(c.tokens) != 0 {
+		t.Errorf("logins %d -> %d, cached %d", logins, h.logins(), len(c.tokens))
+	}
+}
+
+// 2026-11-25, the Manager after a reboot: a typed password got the cached
+// token of the old boot, and the next call 401.
+func TestTypedPasswordAfterRebootGetsNewToken(t *testing.T) {
+	h, url := newFakeHEM(t)
+	c := NewClient(url, Config{AllowPlainHTTPLogin: true})
+	ctx := context.Background()
+	old, err := c.AuthPassword(ctx, []byte("pw"), "keymgmt:list", 300)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.reboot(t)
+	c.seenAt = time.Time{} // a real reboot takes longer than bootCheckEvery
+	logins := h.logins()
+	tok, err := c.AuthPassword(ctx, []byte("pw"), "keymgmt:list", 300)
+	if err != nil || tok == old || h.logins() != logins+1 {
+		t.Fatalf("old token returned (%v), logins %d -> %d", err, logins, h.logins())
+	}
+	if _, err := c.ListKeys(ctx, tok, ListOpts{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNewSpkDropsTokensOfOldBoot(t *testing.T) {
+	h, url := newFakeHEM(t)
+	c := NewClient(url, Config{AllowPlainHTTPLogin: true})
+	ctx := context.Background()
+	if _, err := c.AuthPassword(ctx, []byte("pw"), "keymgmt:list", 300); err != nil {
+		t.Fatal(err)
+	}
+	h.reboot(t)
+	if _, err := c.AuthPassword(ctx, []byte("pw"), "keymgmt:get", 300); err != nil { // sees the new spk
+		t.Fatal(err)
+	}
+	if len(c.tokens) != 1 || c.tokens[0].scopes[0] != "keymgmt:get" {
+		t.Errorf("cache = %+v, want the keymgmt:get token alone", c.tokens)
+	}
+}
+
+// Before a cached token is used (at most every bootCheckEvery) the SDK asks
+// for the spk itself, so no request goes out with a token of the old boot.
+func TestBootCheckBeforeCachedToken(t *testing.T) {
+	h, url := newFakeHEM(t)
+	ctx := context.Background()
+	var asked []string
+	var c *Client
+	c = NewClient(url, Config{AllowPlainHTTPLogin: true,
+		Authorize: func(ctx context.Context, scope string) (string, error) {
+			asked = append(asked, scope)
+			return c.AuthPassword(ctx, []byte("pw"), scope, 300)
+		}})
+	if _, err := c.AuthPassword(ctx, []byte("pw"), "keymgmt:list", 300); err != nil {
+		t.Fatal(err)
+	}
+	h.reboot(t)
+	c.seenAt = time.Time{}
+	mark := len(h.log)
+	if _, err := c.ListKeys(ctx, AutoToken, ListOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	after := h.log[mark:]
+	if after[0].method != "GET" || after[0].path != "/api/auth/token" {
+		t.Errorf("first request %+v, want the challenge", after[0])
+	}
+	for _, e := range after {
+		var claims struct{ Boot int }
+		if strings.HasPrefix(e.path, "/api/keymgmt/") && (!jwtClaims(strings.TrimPrefix(e.auth, "Bearer "), &claims) || claims.Boot != h.boot) {
+			t.Errorf("sent a token of the old boot: %+v", e)
+		}
+	}
+	if strings.Join(asked, " ") != "keymgmt:list" {
+		t.Errorf("asked %v: the remembered password was of the old boot", asked)
+	}
+}
+
+// A reboot the SDK did not see: the picked token is refused with 401, renewed
+// once, and the call goes through.
+func TestPickedTokenRenewedOn401(t *testing.T) {
+	h, url := newFakeHEM(t)
+	ctx := context.Background()
+	var asked []string
+	var c *Client
+	c = NewClient(url, Config{AllowPlainHTTPLogin: true,
+		Authorize: func(ctx context.Context, scope string) (string, error) {
+			asked = append(asked, scope)
+			return c.AuthPassword(ctx, []byte("pw"), scope, 300)
+		}})
+	if _, err := c.AuthPassword(ctx, []byte("pw"), "keymgmt:list", 300); err != nil {
+		t.Fatal(err)
+	}
+	h.reboot(t) // behind the SDK's back: seenAt is fresh, no boot check
+	keys, err := c.ListKeysAll(ctx, AutoToken, false)
+	if err != nil || len(keys) != 1 {
+		t.Fatalf("ListKeysAll: %v %v", keys, err)
+	}
+	if strings.Join(asked, " ") != "keymgmt:list" {
+		t.Errorf("asked %v", asked)
+	}
+	// A token the caller passed is the caller's to renew.
+	mine := fakeJWT(map[string]interface{}{"exp": time.Now().Add(time.Hour).Unix(), "scope": "keymgmt:list", "boot": 0})
+	_, err = c.ListKeys(ctx, mine, ListOpts{})
+	wantCode(t, err, "http_401")
+	if len(asked) != 1 {
+		t.Errorf("a passed token was renewed: asked %v", asked)
+	}
+}
+
+// After a boot the device refuses the login challenge with 403 until a
+// check-in sets its clock; that goes to Authorize, which can check in first.
+func TestChallenge403HandsOverToAuthorize(t *testing.T) {
+	h, url := newFakeHEM(t)
+	ctx := context.Background()
+	var asked []string
+	var c *Client
+	c = NewClient(url, Config{AllowPlainHTTPLogin: true,
+		Authorize: func(ctx context.Context, scope string) (string, error) {
+			asked = append(asked, scope)
+			h.mu.Lock()
+			h.clockUnset = false // as a check-in does
+			h.mu.Unlock()
+			return c.AuthPassword(ctx, []byte("pw"), scope, 300)
+		}})
+	if _, err := c.AuthPassword(ctx, []byte("pw"), "keymgmt:list", 300); err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	h.clockUnset = true
+	h.mu.Unlock()
+	if _, err := c.ListKeys(ctx, AutoToken, ListOpts{}); err != nil { // cached: no challenge
+		t.Fatal(err)
+	}
+	if _, err := c.GetPubKey(ctx, AutoToken, "ab"); err != nil { // a new token: the challenge gets 403
+		t.Fatal(err)
+	}
+	if strings.Join(asked, " ") != "keymgmt:get" {
+		t.Errorf("asked %v", asked)
+	}
+	h.mu.Lock()
+	h.clockUnset = true
+	h.mu.Unlock()
+	_, err := NewClient(url, Config{AllowPlainHTTPLogin: true}).AuthPassword(ctx, []byte("pw"), "keymgmt:get", 300)
+	wantCode(t, err, "http_403")
 }

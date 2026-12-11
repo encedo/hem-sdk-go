@@ -10,6 +10,15 @@
 // pubkey, aad, ctx, iv, tag) are passed as a single CryptoOpts value. Each
 // method documents which fields it honours and rejects the rest, so a field
 // that the endpoint would ignore is reported instead of silently dropped.
+//
+// Every method that takes a token also takes AutoToken, and the SDK then picks
+// the token itself (DEV-535): a cached one holding a scope the method accepts
+// (RequiredScopes), else a new one from the password remembered for the
+// device's current boot, else from Config.Authorize. A token passed is used as
+// it is, and "" means no token. Tokens and the remembered password of a
+// previous device boot are dropped: before a cached one is used, at most every
+// 10 s, the SDK reads the spk of a login challenge, which the device makes
+// anew at every power-up.
 package hem
 
 import (
@@ -20,6 +29,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -51,6 +61,11 @@ const (
 	// tokenSkew keeps a cached token from being handed out moments before the
 	// device would reject it as expired.
 	tokenSkew = 5 * time.Second
+
+	// bootCheckEvery is how often, at most, the boot is checked before a
+	// cached token or the remembered password is used (DEV-535): the spk of a
+	// login challenge, which the device makes anew at every power-up.
+	bootCheckEvery = 10 * time.Second
 )
 
 // HemError represents an error returned by the Encedo HEM API.
@@ -141,6 +156,17 @@ type Config struct {
 	// and bearer calls are not affected.
 	AllowPlainHTTPLogin bool
 
+	// Authorize, when set, gives the SDK a token for scope when a method was
+	// called with AutoToken and has nothing else to use (DEV-535): no cached
+	// token holds a scope the method accepts and no password is remembered
+	// for the device's current boot - or the device refused the login
+	// challenge with 403, which it does after a boot until its clock is set
+	// by a check-in (a broker call, so the application's to make: check in
+	// here, then log in). A UI asks the person here - AuthPassword with the
+	// password, or AuthRemote - and returns the token. Without it such a call
+	// fails with "auth_password_required"; so does an empty token.
+	Authorize func(ctx context.Context, scope string) (string, error)
+
 	// Logf, when set, receives a line per request and response. It is the only
 	// output the SDK produces — nothing is ever written to stdout or stderr.
 	Logf func(format string, v ...interface{})
@@ -158,10 +184,16 @@ type Client struct {
 	plainHTTP  bool          // DEV-532: AllowPlainHTTPLogin
 	logf       func(format string, v ...interface{})
 	httpClient *http.Client
+	authorize  func(ctx context.Context, scope string) (string, error) // DEV-535: Config.Authorize
 
 	mu     sync.Mutex
 	tokens []cachedToken
 	sess   *sessionKey // DEV-532: per-boot session secret, replaces the cached seed
+	// DEV-535: the tokens the SDK picks itself.
+	picked  map[string][]string // token the SDK picked -> the scopes it was for (a 401 asks again)
+	renewed map[string]string   // token refused with 401 -> its replacement, for the same call's next request
+	seenAt  time.Time           // the device last showed its boot: a challenge's spk, or a token it issued
+	bootSpk string              // the spk of the boot the cached tokens belong to (another one = a reboot)
 }
 
 // sessionKey is the cached per-boot session secret (DEV-532):
@@ -215,6 +247,7 @@ func NewClient(hsmURL string, cfg Config) *Client {
 		keyCache:  !cfg.DisableKeyCache,
 		keyTTL:    cfg.KeyCacheTTL,         // DEV-532
 		plainHTTP: cfg.AllowPlainHTTPLogin, // DEV-532
+		authorize: cfg.Authorize,           // DEV-535
 		logf:      cfg.Logf,
 		httpClient: &http.Client{
 			Transport: &http.Transport{
@@ -242,7 +275,44 @@ func (c *Client) req(ctx context.Context, method, url string, body interface{}, 
 // do is req plus the HTTP status code, which the broker polling loop needs:
 // an unanswered request comes back as 202, a success code that nonetheless
 // means "keep waiting".
+//
+// DEV-535: a token the SDK picked (AutoToken) that the device refuses with
+// 401 - it rebooted, or the token ran out on the way - is dropped and the
+// request sent once more with a new one. A token the caller passed is the
+// caller's to renew.
 func (c *Client) do(ctx context.Context, method, url string, body interface{}, token string, out interface{}) (int, error) {
+	if token == AutoToken {
+		return 0, &HemError{Message: "AutoToken reached a request the SDK picks no token for", Code: "invalid_arg"}
+	}
+	c.mu.Lock()
+	if fresh, ok := c.renewed[token]; ok && token != "" { // replaced earlier in the same call
+		token = fresh
+	}
+	alternatives := c.picked[token]
+	c.mu.Unlock()
+
+	status, err := c.send(ctx, method, url, body, token, out)
+	var he *HemError
+	if token == "" || alternatives == nil || !errors.As(err, &he) || he.Code != "http_401" {
+		return status, err
+	}
+	c.mu.Lock()
+	delete(c.picked, token)
+	c.dropToken(token)
+	c.mu.Unlock()
+	fresh, err := c.obtain(ctx, alternatives[0])
+	if err != nil {
+		return status, err
+	}
+	c.mu.Lock()
+	c.pick(fresh, alternatives)
+	c.renewed[token] = fresh
+	c.mu.Unlock()
+	return c.send(ctx, method, url, body, fresh, out)
+}
+
+// send is one HTTP request, as do describes it, without the renewal.
+func (c *Client) send(ctx context.Context, method, url string, body interface{}, token string, out interface{}) (int, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -353,6 +423,11 @@ func (c *Client) cacheFind(wanted []string) (string, bool) {
 }
 
 func (c *Client) cacheStore(requested []string, jwt string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// DEV-535: a token just issued shows the device's current boot as well as
+	// a challenge does - cached or not.
+	c.seenAt = time.Now()
 	granted := TokenScopes(jwt)
 	if granted == nil {
 		granted = requested
@@ -360,10 +435,22 @@ func (c *Client) cacheStore(requested []string, jwt string) {
 	if !c.cacheable(granted) {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.cachePurge()
 	c.tokens = append(c.tokens, cachedToken{scopes: granted, jwt: jwt, exp: jwtExp(jwt)})
+}
+
+// dropToken removes one token from the cache. The caller holds c.mu.
+func (c *Client) dropToken(jwt string) {
+	kept := c.tokens[:0]
+	for _, t := range c.tokens {
+		if t.jwt != jwt {
+			kept = append(kept, t)
+		}
+	}
+	for i := len(kept); i < len(c.tokens); i++ {
+		c.tokens[i] = cachedToken{}
+	}
+	c.tokens = kept
 }
 
 // cachePurge drops expired tokens. The caller holds c.mu.
@@ -430,13 +517,14 @@ func (c *Client) ClearCache() {
 }
 
 // ClearKeys zeroes and drops the cached per-boot session secret (DEV-532) and
-// every cached JWT. Call it on logout, or once a long-running process holds
-// the tokens it needs.
+// every cached JWT, and forgets which tokens the SDK picked (DEV-535). Call it
+// on logout, or once a long-running process holds the tokens it needs.
 func (c *Client) ClearKeys() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.tokens = nil
 	c.dropSession()
+	c.picked, c.renewed = nil, nil
 }
 
 // dropSession zeroes and drops the cached session secret (DEV-532). The
@@ -506,6 +594,200 @@ func jwtClaims(token string, out interface{}) bool {
 		return false
 	}
 	return json.Unmarshal(payload, out) == nil
+}
+
+// -- Tokens the SDK picks (DEV-535) -----------------------------------------
+
+// AutoToken, passed as the token of a method, lets the SDK pick the token
+// itself (DEV-535): any cached token holding a scope the method accepts
+// (RequiredScopes), otherwise a new one for the first of them - with the
+// password remembered for the device's current boot (AuthPassword with a nil
+// password), otherwise from Config.Authorize. Without either the call fails
+// with "auth_password_required". A token the SDK picked that the device
+// refuses with 401 is dropped and the request sent once more with a new one.
+//
+// A token passed is used as it is, and "" still means no token at all (an
+// anonymous search). AutoToken is a marker, never sent to the device.
+const AutoToken = "hem-sdk:auto"
+
+// useScope is the per-key scope; RequiredScopes appends the kid.
+const useScope = "keymgmt:use:"
+
+// requiredScopes lists the scopes the device accepts for each method that
+// takes a token (firmware API reference 1.3, the scope column). Any cached
+// token holding one of them serves the call; with none cached the FIRST is
+// asked for. useScope stands for keymgmt:use:<kid>.
+var requiredScopes = map[string][]string{
+	"CreateKey":     {"keymgmt:gen"},
+	"ImportKey":     {"keymgmt:imp"},
+	"UpdateKey":     {"keymgmt:upd"},
+	"GetPubKey":     {"keymgmt:get", "keymgmt:gen", useScope},
+	"ListKeys":      {"keymgmt:list"},
+	"ListKeysAll":   {"keymgmt:list"},
+	"SearchKeys":    {"keymgmt:search", "keymgmt:list", "auth:ext:pair"},
+	"SearchKeysAll": {"keymgmt:search", "keymgmt:list", "auth:ext:pair"},
+	"DeleteKey":     {"keymgmt:del"},
+	"ECDH":          {useScope}, // a stored peer ExtKID needs no scope of its own
+	"HmacHash":      {useScope},
+	"HmacVerify":    {useScope},
+	"CipherEncrypt": {useScope},
+	"CipherDecrypt": {useScope},
+	"CipherWrap":    {useScope},
+	"CipherUnwrap":  {useScope},
+}
+
+// RequiredScopes returns the scopes the device accepts for the Client method
+// named method (e.g. "ListKeys", "ECDH") called for key kid, in the order the
+// SDK tries them with AutoToken: any one of them serves the call, and the
+// first is the one asked for when none is cached (DEV-535). kid matters only
+// for the methods that accept keymgmt:use:<kid>. nil for a method that takes
+// no token.
+func RequiredScopes(method, kid string) []string {
+	entry := requiredScopes[method]
+	if entry == nil {
+		return nil
+	}
+	out := make([]string, len(entry))
+	for i, s := range entry {
+		if s == useScope {
+			s += kid
+		}
+		out[i] = s
+	}
+	return out
+}
+
+// auto resolves the token of a call to method: token itself unless it is
+// AutoToken, otherwise a cached token holding any scope the call accepts,
+// otherwise one obtained for the first of them.
+func (c *Client) auto(ctx context.Context, token, method, kid string) (string, error) {
+	if token != AutoToken {
+		return token, nil
+	}
+	alternatives := RequiredScopes(method, kid)
+	if alternatives == nil {
+		return "", &HemError{Message: method + " takes no AutoToken", Code: "invalid_arg"}
+	}
+	c.bootCheck(ctx)
+	for _, scope := range alternatives {
+		if hit, ok := c.cacheFind([]string{scope}); ok {
+			c.mu.Lock()
+			c.pick(hit, alternatives)
+			c.mu.Unlock()
+			return hit, nil
+		}
+	}
+	fresh, err := c.obtain(ctx, alternatives[0])
+	if err != nil {
+		return "", err
+	}
+	c.mu.Lock()
+	c.pick(fresh, alternatives)
+	c.mu.Unlock()
+	return fresh, nil
+}
+
+// pick records a token the SDK chose and the scopes it was for, so a 401 can
+// ask again. Entries of tokens past their exp go, so a process calling with
+// AutoToken and the token cache off does not collect them forever. The caller
+// holds c.mu.
+func (c *Client) pick(jwt string, alternatives []string) {
+	if c.picked == nil {
+		c.picked = make(map[string][]string)
+	}
+	if c.renewed == nil {
+		c.renewed = make(map[string]string)
+	}
+	now := time.Now()
+	for t := range c.picked {
+		if exp := jwtExp(t); !exp.IsZero() && now.After(exp) {
+			delete(c.picked, t)
+		}
+	}
+	for old, t := range c.renewed {
+		if exp := jwtExp(t); !exp.IsZero() && now.After(exp) {
+			delete(c.renewed, old)
+		}
+	}
+	c.picked[jwt] = alternatives
+}
+
+// obtain gets a new token for scope: with the password remembered for this
+// device boot, else from Config.Authorize - also when the device refused the
+// login challenge with 403 (no clock after a boot until the check-in, which
+// is the application's to make).
+func (c *Client) obtain(ctx context.Context, scope string) (string, error) {
+	token, err := c.AuthPassword(ctx, nil, scope, 300)
+	if err == nil {
+		return token, nil
+	}
+	var he *HemError
+	handOver := errors.As(err, &he) && (he.Code == "auth_password_required" || he.Code == "http_403")
+	if !handOver || c.authorize == nil {
+		return "", err
+	}
+	token, err = c.authorize(ctx, scope)
+	if err != nil {
+		return "", err
+	}
+	if token == "" {
+		return "", &HemError{Message: "no token for " + scope, Code: "auth_password_required"}
+	}
+	return token, nil
+}
+
+// bootCheck asks whether the device rebooted since the cached tokens were
+// issued: when it has shown nothing of its boot for bootCheckEvery and there
+// is something to lose, it fetches the login challenge (GET /api/auth/token,
+// no token, nothing kept on the device: its jti is an HMAC of the time) and
+// hands its spk to seeSpk. A device that does not answer leaves the cache
+// alone; the request that follows reports what is wrong.
+func (c *Client) bootCheck(ctx context.Context) {
+	c.mu.Lock()
+	idle := len(c.tokens) == 0 && c.sess == nil
+	recent := time.Since(c.seenAt) < bootCheckEvery
+	c.mu.Unlock()
+	if idle || recent {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var challenge struct {
+		SPK string `json:"spk"`
+	}
+	if err := c.req(ctx, "GET", c.baseURL+"/api/auth/token", nil, "", &challenge); err == nil {
+		c.seeSpk(challenge.SPK)
+	}
+}
+
+// seeSpk takes the device's spk from a login challenge: the X25519 key it
+// makes at power-up, so another one than the cached tokens were issued under
+// means it rebooted - they, the tokens the SDK picked and the password
+// remembered for the old boot are dropped. The boot is told by the spk alone,
+// no uptime (owner, 2026-11-25).
+func (c *Client) seeSpk(spk string) {
+	if spk == "" {
+		return
+	}
+	c.mu.Lock()
+	c.seenAt = time.Now()
+	dropped := 0
+	if c.bootSpk != "" && spk != c.bootSpk {
+		dropped = len(c.tokens)
+		c.tokens = nil
+		c.picked, c.renewed = nil, nil
+		if c.sess != nil && c.sess.spk != spk {
+			c.dropSession()
+		}
+	}
+	c.bootSpk = spk
+	c.mu.Unlock()
+	if dropped > 0 {
+		c.debugf("HEM: the device rebooted (a new spk): tokens of the previous boot dropped")
+	}
 }
 
 // -- Checkin -----------------------------------------------------------------
@@ -617,6 +899,12 @@ func buildEjwt(ks []byte, payload map[string]interface{}) (string, error) {
 // The caller owns password and is responsible for zeroing it; the SDK does not,
 // precisely so that it can be passed to several AuthPassword calls in a row.
 //
+// DEV-535: before a cached token is returned - also with a password given - the
+// device's boot is checked, at most every 10 s, by the spk of a login
+// challenge; a new spk drops every token and the remembered secret of the old
+// boot, so the call logs in afresh instead of returning a token the device
+// will refuse.
+//
 // The token carries scope as a string. AuthPasswordScopes asks for several.
 func (c *Client) AuthPassword(ctx context.Context, password []byte, scope string, expSeconds int) (string, error) {
 	return c.authPassword(ctx, password, scope, []string{scope}, expSeconds)
@@ -634,6 +922,7 @@ func (c *Client) authPassword(ctx context.Context, password []byte, wire interfa
 	if err := checkScopes(scopes); err != nil {
 		return "", err
 	}
+	c.bootCheck(ctx) // DEV-535: never a token of the device's previous boot
 	if jwt, ok := c.cacheFind(scopes); ok {
 		return jwt, nil
 	}
@@ -644,6 +933,11 @@ func (c *Client) authPassword(ctx context.Context, password []byte, wire interfa
 			Message: "password login over plain http is refused (Config.AllowPlainHTTPLogin)",
 			Code:    "plain_http_login",
 		}
+	}
+	// Without a password only a remembered secret will do; one that is gone or
+	// past KeyCacheTTL is known without asking the device (as in the JS SDK).
+	if password == nil && !c.remembered() {
+		return "", errPasswordRequired()
 	}
 
 	var challenge struct {
@@ -656,6 +950,7 @@ func (c *Client) authPassword(ctx context.Context, password []byte, wire interfa
 	if err := c.req(ctx, "GET", c.baseURL+"/api/auth/token", nil, "", &challenge); err != nil {
 		return "", err
 	}
+	c.seeSpk(challenge.SPK) // DEV-535: a new spk drops the tokens of the old boot
 
 	ks, pubKeyB64, fresh, err := c.sessionFor(password, challenge.EID, challenge.SPK) // DEV-532
 	if err != nil {
@@ -728,10 +1023,7 @@ func (c *Client) sessionFor(password []byte, eid, spk string) (ks []byte, iss st
 				return ks, iss, nil, nil
 			}
 		}
-		return nil, "", nil, &HemError{
-			Message: "no cached key for this device: a password is required",
-			Code:    "auth_password_required",
-		}
+		return nil, "", nil, errPasswordRequired()
 	}
 
 	seed, iss, err := deriveX25519(password, eid)
@@ -750,6 +1042,29 @@ func (c *Client) sessionFor(password []byte, eid, spk string) (ks []byte, iss st
 		}
 	}
 	return ks, iss, fresh, nil
+}
+
+func errPasswordRequired() error {
+	return &HemError{
+		Message: "no cached key for this device: a password is required",
+		Code:    "auth_password_required",
+	}
+}
+
+// remembered reports whether a session secret is cached and within
+// KeyCacheTTL; one past it is zeroed and dropped. Whether it is of the
+// device's current boot only the challenge tells (sessionFor).
+func (c *Client) remembered() bool {
+	if !c.keyCache {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sess != nil && (c.sess.until.IsZero() || time.Now().Before(c.sess.until)) {
+		return true
+	}
+	c.dropSession()
+	return false
 }
 
 // RemoteOpts tunes the mobile-push authentication flow.
@@ -783,6 +1098,7 @@ func (c *Client) authRemote(ctx context.Context, wire interface{}, scopes []stri
 	if err := checkScopes(scopes); err != nil {
 		return "", err
 	}
+	c.bootCheck(ctx) // DEV-535
 	if jwt, ok := c.cacheFind(scopes); ok {
 		return jwt, nil
 	}
@@ -990,6 +1306,10 @@ type ListOpts struct {
 // changed key moves to the end).
 // Scope: keymgmt:list
 func (c *Client) ListKeys(ctx context.Context, token string, opts ListOpts) (KeyPage, error) {
+	token, err := c.auto(ctx, token, "ListKeys", "") // DEV-535
+	if err != nil {
+		return KeyPage{}, err
+	}
 	limit := opts.Limit
 	if limit <= 0 {
 		limit = PageSize
@@ -1010,6 +1330,10 @@ func (c *Client) ListKeys(ctx context.Context, token string, opts ListOpts) (Key
 // that answered short cannot spin it forever.
 // Scope: keymgmt:list
 func (c *Client) ListKeysAll(ctx context.Context, token string, returnPubkey bool) ([]KeyEntry, error) {
+	token, err := c.auto(ctx, token, "ListKeysAll", "") // DEV-535: one token for every page
+	if err != nil {
+		return nil, err
+	}
 	var all []KeyEntry
 	for offset := 0; ; {
 		page, err := c.ListKeys(ctx, token, ListOpts{Offset: offset, ReturnPubkey: returnPubkey})
@@ -1058,6 +1382,10 @@ type SearchOpts struct {
 // are then left out.
 // Scope: keymgmt:search, keymgmt:list or auth:ext:pair
 func (c *Client) SearchKeys(ctx context.Context, token string, pattern []byte, opts SearchOpts) (KeyPage, error) {
+	token, err := c.auto(ctx, token, "SearchKeys", "") // DEV-535; "" stays anonymous
+	if err != nil {
+		return KeyPage{}, err
+	}
 	b := base64.StdEncoding.EncodeToString(pattern)
 	switch opts.Match {
 	case MatchPrefix:
@@ -1093,6 +1421,10 @@ func (c *Client) SearchKeys(ctx context.Context, token string, pattern []byte, o
 // of one request that finds nothing. opts.Offset and opts.Limit are ignored.
 // Scope: as SearchKeys
 func (c *Client) SearchKeysAll(ctx context.Context, token string, pattern []byte, opts SearchOpts) ([]KeyEntry, error) {
+	token, err := c.auto(ctx, token, "SearchKeysAll", "") // DEV-535: one token for every page; "" stays anonymous
+	if err != nil {
+		return nil, err
+	}
 	var all []KeyEntry
 	opts.Limit = PageSize
 	for opts.Offset = 0; ; {
@@ -1117,6 +1449,9 @@ func (c *Client) SearchKeysAll(ctx context.Context, token string, pattern []byte
 // descr is raw binary, up to 128 bytes, and may be nil.
 // Scope: keymgmt:gen
 func (c *Client) CreateKey(ctx context.Context, token, label, keyType string, descr []byte, mode string) (kid string, err error) {
+	if token, err = c.auto(ctx, token, "CreateKey", ""); err != nil { // DEV-535
+		return "", err
+	}
 	body := map[string]interface{}{
 		"label": label,
 		"type":  keyType,
@@ -1144,6 +1479,9 @@ func (c *Client) CreateKey(ctx context.Context, token, label, keyType string, de
 // which also requires mode to be set.
 // Scope: keymgmt:imp
 func (c *Client) ImportKey(ctx context.Context, token, label, keyType string, pubkey, descr []byte, mode string) (kid string, err error) {
+	if token, err = c.auto(ctx, token, "ImportKey", ""); err != nil { // DEV-535
+		return "", err
+	}
 	body := map[string]interface{}{
 		"label":  label,
 		"type":   keyType,
@@ -1180,6 +1518,10 @@ func (c *Client) UpdateKey(ctx context.Context, token, kid, label string, descr 
 	if label == "" && descr == nil {
 		return &HemError{Message: "UpdateKey: label or descr must be set", Code: "invalid_arg"}
 	}
+	token, err := c.auto(ctx, token, "UpdateKey", kid) // DEV-535
+	if err != nil {
+		return err
+	}
 	body := map[string]interface{}{"kid": kid}
 	if label != "" {
 		body["label"] = label
@@ -1194,6 +1536,10 @@ func (c *Client) UpdateKey(ctx context.Context, token, kid, label string, descr 
 // a private key deleted here cannot be recovered from anywhere else.
 // Scope: keymgmt:del
 func (c *Client) DeleteKey(ctx context.Context, token, kid string) error {
+	token, err := c.auto(ctx, token, "DeleteKey", kid) // DEV-535
+	if err != nil {
+		return err
+	}
 	return c.req(ctx, "DELETE", c.baseURL+"/api/keymgmt/delete/"+kid, nil, token, nil)
 }
 
@@ -1211,6 +1557,10 @@ type PubKeyInfo struct {
 // HTTP 406, not 404 — the status describes existence here, not permission, and
 // a caller checking whether a key is present has to read it that way.
 func (c *Client) GetPubKey(ctx context.Context, token, kid string) (PubKeyInfo, error) {
+	token, err := c.auto(ctx, token, "GetPubKey", kid) // DEV-535
+	if err != nil {
+		return PubKeyInfo{}, err
+	}
 	var resp struct {
 		PubKey  string `json:"pubkey"`
 		Type    string `json:"type"`
@@ -1348,6 +1698,10 @@ func (c *Client) ECDH(ctx context.Context, token, kid string, opts CryptoOpts) (
 	if err := opts.reject("ECDH", "alg"); err != nil {
 		return nil, err
 	}
+	token, err := c.auto(ctx, token, "ECDH", kid) // DEV-535
+	if err != nil {
+		return nil, err
+	}
 	body := map[string]interface{}{"kid": kid}
 	if err := opts.applyPeer(body); err != nil {
 		return nil, err
@@ -1381,6 +1735,10 @@ func (c *Client) HmacHash(ctx context.Context, token, kid string, msg []byte, op
 		return nil, err
 	}
 	if err := checkMsgSize("HmacHash", msg); err != nil {
+		return nil, err
+	}
+	token, err := c.auto(ctx, token, "HmacHash", kid) // DEV-535
+	if err != nil {
 		return nil, err
 	}
 	body := map[string]interface{}{
@@ -1426,6 +1784,10 @@ func (c *Client) HmacVerify(ctx context.Context, token, kid string, msg, mac []b
 	if err := checkMsgSize("HmacVerify", msg); err != nil {
 		return err
 	}
+	token, err := c.auto(ctx, token, "HmacVerify", kid) // DEV-535
+	if err != nil {
+		return err
+	}
 	body := map[string]interface{}{
 		"kid": kid,
 		"msg": base64.StdEncoding.EncodeToString(msg),
@@ -1465,6 +1827,10 @@ func (c *Client) CipherEncrypt(ctx context.Context, token, kid string, plaintext
 		return nil, err
 	}
 	if err := checkMsgSize("CipherEncrypt", plaintext); err != nil {
+		return nil, err
+	}
+	token, err := c.auto(ctx, token, "CipherEncrypt", kid) // DEV-535
+	if err != nil {
 		return nil, err
 	}
 	body := map[string]interface{}{
@@ -1510,6 +1876,10 @@ func (c *Client) CipherDecrypt(ctx context.Context, token, kid string, ciphertex
 		return nil, err
 	}
 	if err := checkMsgSize("CipherDecrypt", ciphertext); err != nil {
+		return nil, err
+	}
+	token, err := c.auto(ctx, token, "CipherDecrypt", kid) // DEV-535
+	if err != nil {
 		return nil, err
 	}
 	body := map[string]interface{}{
@@ -1558,6 +1928,10 @@ func (c *Client) CipherWrap(ctx context.Context, token, kid string, data []byte,
 	if err := checkMsgSize("CipherWrap", data); err != nil {
 		return nil, err
 	}
+	token, err := c.auto(ctx, token, "CipherWrap", kid) // DEV-535
+	if err != nil {
+		return nil, err
+	}
 	body := map[string]interface{}{
 		"kid": kid,
 		"msg": base64.StdEncoding.EncodeToString(data),
@@ -1596,6 +1970,10 @@ func (c *Client) CipherUnwrap(ctx context.Context, token, kid string, wrapped []
 		return nil, err
 	}
 	if err := checkMsgSize("CipherUnwrap", wrapped); err != nil {
+		return nil, err
+	}
+	token, err := c.auto(ctx, token, "CipherUnwrap", kid) // DEV-535
+	if err != nil {
 		return nil, err
 	}
 	body := map[string]interface{}{
