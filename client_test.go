@@ -1180,6 +1180,50 @@ func TestAuthRemoteTTL(t *testing.T) {
 	}
 }
 
+// The note goes with auth/ext/request as it is; none without one; a note
+// over 128 bytes or not UTF-8 never reaches the device.
+func TestAuthRemoteNote(t *testing.T) {
+	var notes []interface{}
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]interface{}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch r.URL.Path {
+		case "/notify/session":
+			io.WriteString(w, `{"epk":"x"}`)
+		case "/api/auth/ext/request":
+			notes = append(notes, body["note"])
+			io.WriteString(w, `{"authreq":"r"}`)
+		case "/notify/event/new":
+			io.WriteString(w, `{"eventid":"e1"}`)
+		case "/notify/event/check/e1":
+			io.WriteString(w, `{"authreply":"ok"}`)
+		case "/api/auth/ext/token":
+			io.WriteString(w, `{"token":"`+fakeJWT(map[string]interface{}{"exp": time.Now().Add(time.Hour).Unix(), "scope": "keymgmt:get"})+`"}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	srvURL = srv.URL
+	ctx := context.Background()
+	c := NewClient(srvURL, Config{Broker: srvURL, DisableTokenCache: true})
+	if _, err := c.AuthRemote(ctx, "keymgmt:get", RemoteOpts{PollInterval: time.Millisecond, Note: "SSH Agent · list keys"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.AuthRemote(ctx, "keymgmt:get", RemoteOpts{PollInterval: time.Millisecond}); err != nil {
+		t.Fatal(err)
+	}
+	if len(notes) != 2 || notes[0] != "SSH Agent · list keys" || notes[1] != nil {
+		t.Errorf("notes sent = %v", notes)
+	}
+	for _, bad := range []string{strings.Repeat("n", 129), "\xff"} {
+		_, err := c.AuthRemote(ctx, "keymgmt:get", RemoteOpts{Note: bad})
+		wantCode(t, err, "invalid_arg")
+	}
+	if len(notes) != 2 {
+		t.Error("a bad note reached the device")
+	}
+}
+
 func TestTestExtAuth(t *testing.T) {
 	h, url := newFakeHEM(t)
 	c := NewClient(url, Config{AllowPlainHTTPLogin: true, Broker: url})

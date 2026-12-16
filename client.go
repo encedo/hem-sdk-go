@@ -39,6 +39,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/curve25519"
 	"golang.org/x/crypto/pbkdf2"
@@ -1093,7 +1094,14 @@ type RemoteOpts struct {
 	// Zero sends none. A token asked for with a TTL is cached for calls with
 	// the same TTL only - the ctx is part of the token.
 	TTL time.Duration
+	// Note is shown with the request on the phone (auth/ext/request note,
+	// 1..128 bytes of UTF-8; one-way, the device does not check it).
+	// Empty sends none.
+	Note string
 }
+
+// remoteNoteMax: auth/ext/request note, 1..128 bytes of UTF-8.
+const remoteNoteMax = 128
 
 // remoteCtx is the ctx of a remote request: ttl=<s> when a TTL is asked for,
 // else "" (nothing sent).
@@ -1131,6 +1139,9 @@ func (c *Client) authRemote(ctx context.Context, wire interface{}, scopes []stri
 	if err != nil {
 		return "", err
 	}
+	if len(opts.Note) > remoteNoteMax || !utf8.ValidString(opts.Note) {
+		return "", &HemError{Message: fmt.Sprintf("AuthRemote: note is 1..%d bytes of UTF-8", remoteNoteMax), Code: "invalid_arg"}
+	}
 	c.bootCheck(ctx) // DEV-535
 	if jwt, ok := c.cacheFind(scopes, reqCtx); ok {
 		return jwt, nil
@@ -1154,6 +1165,9 @@ func (c *Client) authRemote(ctx context.Context, wire interface{}, scopes []stri
 	session["scope"] = wire
 	if reqCtx != "" {
 		session["ctx"] = reqCtx
+	}
+	if opts.Note != "" {
+		session["note"] = opts.Note
 	}
 	var challenge map[string]interface{}
 	if err := c.req(ctx, "POST", c.baseURL+"/api/auth/ext/request", session, "", &challenge); err != nil {
