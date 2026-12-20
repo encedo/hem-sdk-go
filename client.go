@@ -645,6 +645,9 @@ var requiredScopes = map[string][]string{
 	"CipherDecrypt": {useScope},
 	"CipherWrap":    {useScope},
 	"CipherUnwrap":  {useScope},
+	"HpkeSeal":      {useScope},
+	"HpkeOpen":      {useScope},
+	"Attest":        {useScope}, // with a KID only; without one any token serves
 }
 
 // RequiredScopes returns the scopes the device accepts for the Client method
