@@ -3,6 +3,7 @@ package hem
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 )
 
@@ -83,8 +84,10 @@ func checkNonce(op string, nonce []byte) error {
 // serves; with KID the token must hold keymgmt:use:<KID>. AutoToken is accepted
 // with KID only, where there is a scope to pick.
 //
-// The token is returned as it is: checking its signature and chain is the
-// verifier's work, not the SDK's. ParseAttestation reads what it says.
+// The token is returned as it is. ParseAttestation reads what it says;
+// PrepareAttestation / VerifyAttestation check it locally (signature, claims,
+// the proof of possession), VerifyDeviceCertificate the device certificate,
+// and AttestService asks attest.encedo.com.
 func (c *Client) Attest(ctx context.Context, token string, opts AttestOpts) (string, error) {
 	if err := checkNonce("Attest", opts.Nonce); err != nil {
 		return "", err
@@ -170,15 +173,107 @@ type AttestationClaims struct {
 	Scope []string         `json:"scope"`
 	Host  *AttestationHost `json:"host"`
 	Raw   map[string]interface{}
+
+	// The blocks below are read best-effort: a block of an unexpected shape
+	// is left nil (VerifyAttestation says what is wrong with it).
+	Jti    string             `json:"-"`
+	Device *AttestationDevice `json:"-"`
+	Key    *AttestationKey    `json:"-"`
+	Pop    *AttestationPop    `json:"-"`
+	Auth   *AttestationAuth   `json:"-"`
+}
+
+// AttestationDevice is the "device" block. With the scope item "assurance"
+// (firmware 1.4) only Assurance is set.
+type AttestationDevice struct {
+	Hwv       string   `json:"hwv"`
+	Fwv       string   `json:"fwv"`
+	Blv       string   `json:"blv"`
+	Assurance string   `json:"assurance"` // "hard" (PPA, secure element), "soft" (EPA)
+	CcMode    int      `json:"cc_mode"`
+	Policy    []string `json:"policy"`
+	FwCID     string   `json:"fw_cid"`
+	BlCID     string   `json:"bl_cid"`
+}
+
+// AttestationPubKey is key.pubkey of a token: Primary as keymgmt/get gives it
+// (NIST SEC1 compressed, X25519 / X448 / Ed25519 / Ed448 raw, ML-KEM / ML-DSA
+// encoded); Derived the X25519 key of an ED25519 key with ECDH.
+type AttestationPubKey struct {
+	Primary []byte `json:"primary"`
+	Derived []byte `json:"derived"`
+}
+
+// AttestationKey is the "key" block: the attested key.
+type AttestationKey struct {
+	KID        string            `json:"kid"`
+	Type       string            `json:"type"`
+	Modes      []string          `json:"modes"`
+	PubKey     AttestationPubKey `json:"pubkey"`
+	Properties struct {
+		PrivateKey bool `json:"privatekey"`
+		Derived    bool `json:"derived"`
+	} `json:"properties"`
+	Created int64  `json:"created"`
+	Updated int64  `json:"updated"`
+	Label   string `json:"label"` // with the scope item "metadata" / IncludeMetadata
+	Descr   []byte `json:"descr"`
+}
+
+// AttestationPop is the "pop" block: one of the three is set.
+type AttestationPop struct {
+	Signature []byte `json:"signature"` // PoP sig
+	Mac       []byte `json:"mac"`       // PoP ecdh, kem
+	Export    []byte `json:"export"`    // PoP hpke
+}
+
+// AttestationAuth is the "auth" block (DEV-511): how the token behind the
+// request was obtained.
+type AttestationAuth struct {
+	V    int                    `json:"v"`
+	Iat  int64                  `json:"iat"`
+	Age  int64                  `json:"age"`  // s since the login started
+	Mth  string                 `json:"mth"`  // "pwd" or "ext"
+	AKID string                 `json:"akid"` // ext: the authenticator's KID
+	Actx map[string]interface{} `json:"actx"` // ext: what the authenticator app declared
+	Org  string                 `json:"org"`  // the login's Origin
+	Tts  bool                   `json:"tts"`  // iat / exp from a trusted clock
 }
 
 // ParseAttestation reads the body of an attestation token WITHOUT checking
 // its signature: it tells a program what the device said, not whether to
-// believe it. false when token is not a JWT.
+// believe it. false when token is not a JWT. VerifyAttestation checks it.
 func ParseAttestation(token string) (AttestationClaims, bool) {
 	var out AttestationClaims
 	if !jwtClaims(token, &out) || !jwtClaims(token, &out.Raw) {
 		return AttestationClaims{}, false
 	}
+	out.fillBlocks()
 	return out, true
+}
+
+// fillBlocks reads the blocks of Raw that have no part in ParseAttestation's
+// verdict, each on its own: one of an unexpected shape stays nil.
+func (c *AttestationClaims) fillBlocks() {
+	c.Jti, _ = c.Raw["jti"].(string)
+	block := func(name string, out interface{}) bool {
+		v, ok := c.Raw[name].(map[string]interface{})
+		if !ok {
+			return false
+		}
+		data, err := json.Marshal(v)
+		return err == nil && json.Unmarshal(data, out) == nil
+	}
+	if d := new(AttestationDevice); block("device", d) {
+		c.Device = d
+	}
+	if k := new(AttestationKey); block("key", k) {
+		c.Key = k
+	}
+	if p := new(AttestationPop); block("pop", p) {
+		c.Pop = p
+	}
+	if a := new(AttestationAuth); block("auth", a) {
+		c.Auth = a
+	}
 }

@@ -1,0 +1,1390 @@
+{
+    "note": "want = scope_check() of attest.encedo.com lib/verify.php (DEV-542 / DEV-544) for each body",
+    "cases": [
+        {
+            "name": "fw 1.3 full token",
+            "body": {
+                "device": {
+                    "hwv": "PPA rev 2.2",
+                    "fwv": "Encedo nGINE FW v1.4.0",
+                    "assurance": "hard"
+                }
+            },
+            "want": ""
+        },
+        {
+            "name": "no scope, no device",
+            "body": [],
+            "want": "device"
+        },
+        {
+            "name": "no scope, device without fwv",
+            "body": {
+                "device": {
+                    "hwv": "x"
+                }
+            },
+            "want": "device"
+        },
+        {
+            "name": "no scope, device a list",
+            "body": {
+                "device": [
+                    "x"
+                ]
+            },
+            "want": "device"
+        },
+        {
+            "name": "no scope, host",
+            "body": {
+                "device": {
+                    "hwv": "PPA rev 2.2",
+                    "fwv": "Encedo nGINE FW v1.4.0",
+                    "assurance": "hard"
+                },
+                "host": {
+                    "hostname": "krzysztof.ence.do",
+                    "allow_bridge": true,
+                    "bridge": "krzysztof.go.ence.do",
+                    "tls": {
+                        "names": [
+                            "krzysztof.ence.do",
+                            "krzysztof.go.ence.do"
+                        ],
+                        "spki_sha256": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+                    }
+                }
+            },
+            "want": "host without scope"
+        },
+        {
+            "name": "no scope, key and auth",
+            "body": {
+                "device": {
+                    "hwv": "PPA rev 2.2",
+                    "fwv": "Encedo nGINE FW v1.4.0",
+                    "assurance": "hard"
+                },
+                "key": {
+                    "kid": "0123456789abcdef0123456789abcdef",
+                    "type": "SECP256R1",
+                    "modes": [
+                        "ExDSA"
+                    ]
+                },
+                "auth": {
+                    "v": 1
+                }
+            },
+            "want": ""
+        },
+        {
+            "name": "empty scope",
+            "body": {
+                "scope": [],
+                "device": {
+                    "hwv": "PPA rev 2.2",
+                    "fwv": "Encedo nGINE FW v1.4.0",
+                    "assurance": "hard"
+                }
+            },
+            "want": "scope"
+        },
+        {
+            "name": "empty object scope",
+            "body": {
+                "scope": [],
+                "device": {
+                    "hwv": "PPA rev 2.2",
+                    "fwv": "Encedo nGINE FW v1.4.0",
+                    "assurance": "hard"
+                }
+            },
+            "want": "scope"
+        },
+        {
+            "name": "nine items",
+            "body": {
+                "scope": [
+                    "key",
+                    "key",
+                    "key",
+                    "key",
+                    "key",
+                    "key",
+                    "key",
+                    "key",
+                    "key"
+                ]
+            },
+            "want": "scope"
+        },
+        {
+            "name": "scope a string",
+            "body": {
+                "scope": "device",
+                "device": {
+                    "hwv": "PPA rev 2.2",
+                    "fwv": "Encedo nGINE FW v1.4.0",
+                    "assurance": "hard"
+                }
+            },
+            "want": "scope"
+        },
+        {
+            "name": "unknown item",
+            "body": {
+                "scope": [
+                    "foo"
+                ]
+            },
+            "want": "scope: unknown item"
+        },
+        {
+            "name": "number item",
+            "body": {
+                "scope": [
+                    1
+                ]
+            },
+            "want": "scope: unknown item"
+        },
+        {
+            "name": "repeated item",
+            "body": {
+                "scope": [
+                    "device",
+                    "device"
+                ],
+                "device": {
+                    "hwv": "PPA rev 2.2",
+                    "fwv": "Encedo nGINE FW v1.4.0",
+                    "assurance": "hard"
+                }
+            },
+            "want": "scope: repeated item"
+        },
+        {
+            "name": "assurance with device",
+            "body": {
+                "scope": [
+                    "assurance",
+                    "device"
+                ],
+                "device": {
+                    "hwv": "PPA rev 2.2",
+                    "fwv": "Encedo nGINE FW v1.4.0",
+                    "assurance": "hard"
+                }
+            },
+            "want": "scope: assurance with device"
+        },
+        {
+            "name": "device",
+            "body": {
+                "scope": [
+                    "device"
+                ],
+                "device": {
+                    "hwv": "PPA rev 2.2",
+                    "fwv": "Encedo nGINE FW v1.4.0",
+                    "assurance": "hard"
+                }
+            },
+            "want": ""
+        },
+        {
+            "name": "device, assurance-only block",
+            "body": {
+                "scope": [
+                    "device"
+                ],
+                "device": {
+                    "assurance": "hard"
+                }
+            },
+            "want": "device"
+        },
+        {
+            "name": "device, no block",
+            "body": {
+                "scope": [
+                    "device"
+                ]
+            },
+            "want": "device"
+        },
+        {
+            "name": "assurance hard",
+            "body": {
+                "scope": [
+                    "assurance"
+                ],
+                "device": {
+                    "assurance": "hard"
+                }
+            },
+            "want": ""
+        },
+        {
+            "name": "assurance soft",
+            "body": {
+                "scope": [
+                    "assurance"
+                ],
+                "device": {
+                    "assurance": "soft"
+                }
+            },
+            "want": ""
+        },
+        {
+            "name": "assurance medium",
+            "body": {
+                "scope": [
+                    "assurance"
+                ],
+                "device": {
+                    "assurance": "medium"
+                }
+            },
+            "want": "device: assurance only"
+        },
+        {
+            "name": "assurance not a string",
+            "body": {
+                "scope": [
+                    "assurance"
+                ],
+                "device": {
+                    "assurance": 1
+                }
+            },
+            "want": "device: assurance only"
+        },
+        {
+            "name": "assurance, full block",
+            "body": {
+                "scope": [
+                    "assurance"
+                ],
+                "device": {
+                    "hwv": "PPA rev 2.2",
+                    "fwv": "Encedo nGINE FW v1.4.0",
+                    "assurance": "hard"
+                }
+            },
+            "want": "device: assurance only"
+        },
+        {
+            "name": "assurance, no block",
+            "body": {
+                "scope": [
+                    "assurance"
+                ]
+            },
+            "want": "device: assurance only"
+        },
+        {
+            "name": "assurance, block a list",
+            "body": {
+                "scope": [
+                    "assurance"
+                ],
+                "device": [
+                    "hard"
+                ]
+            },
+            "want": "device: assurance only"
+        },
+        {
+            "name": "device not in scope",
+            "body": {
+                "scope": [
+                    "key"
+                ],
+                "device": {
+                    "hwv": "PPA rev 2.2",
+                    "fwv": "Encedo nGINE FW v1.4.0",
+                    "assurance": "hard"
+                }
+            },
+            "want": "device not in scope"
+        },
+        {
+            "name": "device null not in scope",
+            "body": {
+                "scope": [
+                    "key"
+                ],
+                "device": null
+            },
+            "want": "device not in scope"
+        },
+        {
+            "name": "key without block",
+            "body": {
+                "scope": [
+                    "key"
+                ]
+            },
+            "want": ""
+        },
+        {
+            "name": "key with block",
+            "body": {
+                "scope": [
+                    "key"
+                ],
+                "key": {
+                    "kid": "0123456789abcdef0123456789abcdef",
+                    "type": "SECP256R1",
+                    "modes": [
+                        "ExDSA"
+                    ]
+                }
+            },
+            "want": ""
+        },
+        {
+            "name": "auth in scope, no block",
+            "body": {
+                "scope": [
+                    "device",
+                    "auth"
+                ],
+                "device": {
+                    "hwv": "PPA rev 2.2",
+                    "fwv": "Encedo nGINE FW v1.4.0",
+                    "assurance": "hard"
+                }
+            },
+            "want": "auth in scope, no auth block"
+        },
+        {
+            "name": "auth not in scope",
+            "body": {
+                "scope": [
+                    "device"
+                ],
+                "device": {
+                    "hwv": "PPA rev 2.2",
+                    "fwv": "Encedo nGINE FW v1.4.0",
+                    "assurance": "hard"
+                },
+                "auth": {
+                    "v": 1
+                }
+            },
+            "want": "auth not in scope"
+        },
+        {
+            "name": "auth not an object",
+            "body": {
+                "scope": [
+                    "device",
+                    "auth"
+                ],
+                "device": {
+                    "hwv": "PPA rev 2.2",
+                    "fwv": "Encedo nGINE FW v1.4.0",
+                    "assurance": "hard"
+                },
+                "auth": "x"
+            },
+            "want": "auth"
+        },
+        {
+            "name": "auth",
+            "body": {
+                "scope": [
+                    "device",
+                    "auth"
+                ],
+                "device": {
+                    "hwv": "PPA rev 2.2",
+                    "fwv": "Encedo nGINE FW v1.4.0",
+                    "assurance": "hard"
+                },
+                "auth": {
+                    "v": 1
+                }
+            },
+            "want": ""
+        },
+        {
+            "name": "key not in scope",
+            "body": {
+                "scope": [
+                    "device"
+                ],
+                "device": {
+                    "hwv": "PPA rev 2.2",
+                    "fwv": "Encedo nGINE FW v1.4.0",
+                    "assurance": "hard"
+                },
+                "key": {
+                    "kid": "0123456789abcdef0123456789abcdef",
+                    "type": "SECP256R1",
+                    "modes": [
+                        "ExDSA"
+                    ]
+                }
+            },
+            "want": "key not in scope"
+        },
+        {
+            "name": "key null not in scope",
+            "body": {
+                "scope": [
+                    "device"
+                ],
+                "device": {
+                    "hwv": "PPA rev 2.2",
+                    "fwv": "Encedo nGINE FW v1.4.0",
+                    "assurance": "hard"
+                },
+                "key": null
+            },
+            "want": "key not in scope"
+        },
+        {
+            "name": "label not in scope",
+            "body": {
+                "scope": [
+                    "key"
+                ],
+                "key": {
+                    "kid": "0123456789abcdef0123456789abcdef",
+                    "type": "SECP256R1",
+                    "modes": [
+                        "ExDSA"
+                    ],
+                    "label": "L"
+                }
+            },
+            "want": "key metadata not in scope"
+        },
+        {
+            "name": "descr not in scope",
+            "body": {
+                "scope": [
+                    "key"
+                ],
+                "key": {
+                    "kid": "0123456789abcdef0123456789abcdef",
+                    "type": "SECP256R1",
+                    "modes": [
+                        "ExDSA"
+                    ],
+                    "descr": "ZA=="
+                }
+            },
+            "want": "key metadata not in scope"
+        },
+        {
+            "name": "metadata",
+            "body": {
+                "scope": [
+                    "key",
+                    "metadata"
+                ],
+                "key": {
+                    "kid": "0123456789abcdef0123456789abcdef",
+                    "type": "SECP256R1",
+                    "modes": [
+                        "ExDSA"
+                    ],
+                    "label": "L",
+                    "descr": "ZA=="
+                }
+            },
+            "want": ""
+        },
+        {
+            "name": "metadata without key block",
+            "body": {
+                "scope": [
+                    "metadata"
+                ]
+            },
+            "want": ""
+        },
+        {
+            "name": "host in scope, no block",
+            "body": {
+                "scope": [
+                    "host"
+                ]
+            },
+            "want": "host in scope, no host block"
+        },
+        {
+            "name": "host not in scope",
+            "body": {
+                "scope": [
+                    "device"
+                ],
+                "device": {
+                    "hwv": "PPA rev 2.2",
+                    "fwv": "Encedo nGINE FW v1.4.0",
+                    "assurance": "hard"
+                },
+                "host": {
+                    "hostname": "krzysztof.ence.do",
+                    "allow_bridge": true,
+                    "bridge": "krzysztof.go.ence.do",
+                    "tls": {
+                        "names": [
+                            "krzysztof.ence.do",
+                            "krzysztof.go.ence.do"
+                        ],
+                        "spki_sha256": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+                    }
+                }
+            },
+            "want": "host not in scope"
+        },
+        {
+            "name": "host",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "krzysztof.ence.do",
+                    "allow_bridge": true,
+                    "bridge": "krzysztof.go.ence.do",
+                    "tls": {
+                        "names": [
+                            "krzysztof.ence.do",
+                            "krzysztof.go.ence.do"
+                        ],
+                        "spki_sha256": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+                    }
+                }
+            },
+            "want": ""
+        },
+        {
+            "name": "host with everything",
+            "body": {
+                "scope": [
+                    "host",
+                    "device",
+                    "key",
+                    "metadata",
+                    "auth"
+                ],
+                "device": {
+                    "hwv": "PPA rev 2.2",
+                    "fwv": "Encedo nGINE FW v1.4.0",
+                    "assurance": "hard"
+                },
+                "key": {
+                    "kid": "0123456789abcdef0123456789abcdef",
+                    "type": "SECP256R1",
+                    "modes": [
+                        "ExDSA"
+                    ],
+                    "label": "L"
+                },
+                "auth": {
+                    "v": 1
+                },
+                "host": {
+                    "hostname": "krzysztof.ence.do",
+                    "allow_bridge": true,
+                    "bridge": "krzysztof.go.ence.do",
+                    "tls": {
+                        "names": [
+                            "krzysztof.ence.do",
+                            "krzysztof.go.ence.do"
+                        ],
+                        "spki_sha256": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+                    }
+                }
+            },
+            "want": ""
+        },
+        {
+            "name": "host a list",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": [
+                    "x"
+                ]
+            },
+            "want": "host"
+        },
+        {
+            "name": "host empty object",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": []
+            },
+            "want": "host"
+        },
+        {
+            "name": "host a string",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": "x"
+            },
+            "want": "host"
+        },
+        {
+            "name": "host null",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": null
+            },
+            "want": "host"
+        },
+        {
+            "name": "hostname empty",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "",
+                    "allow_bridge": true,
+                    "bridge": "krzysztof.go.ence.do",
+                    "tls": {
+                        "names": [
+                            "krzysztof.ence.do",
+                            "krzysztof.go.ence.do"
+                        ],
+                        "spki_sha256": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+                    }
+                }
+            },
+            "want": "host.hostname"
+        },
+        {
+            "name": "hostname missing",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "allow_bridge": true,
+                    "bridge": "krzysztof.go.ence.do",
+                    "tls": {
+                        "names": [
+                            "krzysztof.ence.do",
+                            "krzysztof.go.ence.do"
+                        ],
+                        "spki_sha256": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+                    }
+                }
+            },
+            "want": "host.hostname"
+        },
+        {
+            "name": "hostname a number",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": 5,
+                    "allow_bridge": true,
+                    "bridge": "krzysztof.go.ence.do",
+                    "tls": {
+                        "names": [
+                            "krzysztof.ence.do",
+                            "krzysztof.go.ence.do"
+                        ],
+                        "spki_sha256": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+                    }
+                }
+            },
+            "want": "host.hostname"
+        },
+        {
+            "name": "allow_bridge missing",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "krzysztof.ence.do",
+                    "bridge": "krzysztof.go.ence.do",
+                    "tls": {
+                        "names": [
+                            "krzysztof.ence.do",
+                            "krzysztof.go.ence.do"
+                        ],
+                        "spki_sha256": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+                    }
+                }
+            },
+            "want": "host.allow_bridge"
+        },
+        {
+            "name": "allow_bridge a string",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "krzysztof.ence.do",
+                    "allow_bridge": "true",
+                    "bridge": "krzysztof.go.ence.do",
+                    "tls": {
+                        "names": [
+                            "krzysztof.ence.do",
+                            "krzysztof.go.ence.do"
+                        ],
+                        "spki_sha256": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+                    }
+                }
+            },
+            "want": "host.allow_bridge"
+        },
+        {
+            "name": "allow_bridge, no bridge",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "krzysztof.ence.do",
+                    "allow_bridge": true,
+                    "tls": {
+                        "names": [
+                            "krzysztof.ence.do",
+                            "krzysztof.go.ence.do"
+                        ],
+                        "spki_sha256": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+                    }
+                }
+            },
+            "want": "host: allow_bridge, no bridge"
+        },
+        {
+            "name": "bridge, not allowed",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "krzysztof.ence.do",
+                    "allow_bridge": false,
+                    "bridge": "krzysztof.go.ence.do",
+                    "tls": {
+                        "names": [
+                            "krzysztof.ence.do",
+                            "krzysztof.go.ence.do"
+                        ],
+                        "spki_sha256": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+                    }
+                }
+            },
+            "want": "host: bridge, not allowed"
+        },
+        {
+            "name": "no bridge, not allowed",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "krzysztof.ence.do",
+                    "allow_bridge": false,
+                    "tls": {
+                        "names": [
+                            "krzysztof.ence.do",
+                            "krzysztof.go.ence.do"
+                        ],
+                        "spki_sha256": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+                    }
+                }
+            },
+            "want": ""
+        },
+        {
+            "name": "own domain, no bridge",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "hsm.example.com",
+                    "allow_bridge": false,
+                    "tls": {
+                        "names": [
+                            "krzysztof.ence.do",
+                            "krzysztof.go.ence.do"
+                        ],
+                        "spki_sha256": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+                    }
+                }
+            },
+            "want": ""
+        },
+        {
+            "name": "bridge, hostname not ence.do",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "hsm.example.com",
+                    "allow_bridge": true,
+                    "bridge": "hsm.go.ence.do",
+                    "tls": {
+                        "names": [
+                            "krzysztof.ence.do",
+                            "krzysztof.go.ence.do"
+                        ],
+                        "spki_sha256": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+                    }
+                }
+            },
+            "want": "host: bridge, hostname not <label>.ence.do"
+        },
+        {
+            "name": "bridge, hostname two labels",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "a.b.ence.do",
+                    "allow_bridge": true,
+                    "bridge": "a.b.go.ence.do",
+                    "tls": {
+                        "names": [
+                            "krzysztof.ence.do",
+                            "krzysztof.go.ence.do"
+                        ],
+                        "spki_sha256": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+                    }
+                }
+            },
+            "want": "host: bridge, hostname not <label>.ence.do"
+        },
+        {
+            "name": "bridge, hostname newline",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "krzysztof.ence.do\n",
+                    "allow_bridge": true,
+                    "bridge": "krzysztof.go.ence.do",
+                    "tls": {
+                        "names": [
+                            "krzysztof.ence.do",
+                            "krzysztof.go.ence.do"
+                        ],
+                        "spki_sha256": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+                    }
+                }
+            },
+            "want": "host: bridge, hostname not <label>.ence.do"
+        },
+        {
+            "name": "bridge, label dash at end",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "krzysztof-.ence.do",
+                    "allow_bridge": true,
+                    "bridge": "krzysztof-.go.ence.do",
+                    "tls": {
+                        "names": [
+                            "krzysztof.ence.do",
+                            "krzysztof.go.ence.do"
+                        ],
+                        "spki_sha256": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+                    }
+                }
+            },
+            "want": "host: bridge, hostname not <label>.ence.do"
+        },
+        {
+            "name": "bridge, label 63",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.ence.do",
+                    "allow_bridge": true,
+                    "bridge": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.go.ence.do",
+                    "tls": {
+                        "names": [
+                            "krzysztof.ence.do",
+                            "krzysztof.go.ence.do"
+                        ],
+                        "spki_sha256": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+                    }
+                }
+            },
+            "want": ""
+        },
+        {
+            "name": "bridge, label 64",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.ence.do",
+                    "allow_bridge": true,
+                    "bridge": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.go.ence.do",
+                    "tls": {
+                        "names": [
+                            "krzysztof.ence.do",
+                            "krzysztof.go.ence.do"
+                        ],
+                        "spki_sha256": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+                    }
+                }
+            },
+            "want": "host: bridge, hostname not <label>.ence.do"
+        },
+        {
+            "name": "bridge wrong",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "krzysztof.ence.do",
+                    "allow_bridge": true,
+                    "bridge": "other.go.ence.do",
+                    "tls": {
+                        "names": [
+                            "krzysztof.ence.do",
+                            "krzysztof.go.ence.do"
+                        ],
+                        "spki_sha256": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+                    }
+                }
+            },
+            "want": "host.bridge"
+        },
+        {
+            "name": "bridge a number",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "krzysztof.ence.do",
+                    "allow_bridge": true,
+                    "bridge": 1,
+                    "tls": {
+                        "names": [
+                            "krzysztof.ence.do",
+                            "krzysztof.go.ence.do"
+                        ],
+                        "spki_sha256": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+                    }
+                }
+            },
+            "want": "host.bridge"
+        },
+        {
+            "name": "bridge, upper case hostname",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "Krzysztof.ENCE.do",
+                    "allow_bridge": true,
+                    "bridge": "Krzysztof.go.ence.do",
+                    "tls": {
+                        "names": [
+                            "krzysztof.ence.do",
+                            "krzysztof.go.ence.do"
+                        ],
+                        "spki_sha256": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+                    }
+                }
+            },
+            "want": ""
+        },
+        {
+            "name": "bridge, upper case bridge",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "krzysztof.ence.do",
+                    "allow_bridge": true,
+                    "bridge": "KRZYSZTOF.go.ence.do",
+                    "tls": {
+                        "names": [
+                            "krzysztof.ence.do",
+                            "krzysztof.go.ence.do"
+                        ],
+                        "spki_sha256": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+                    }
+                }
+            },
+            "want": "host.bridge"
+        },
+        {
+            "name": "no tls",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "krzysztof.ence.do",
+                    "allow_bridge": true,
+                    "bridge": "krzysztof.go.ence.do"
+                }
+            },
+            "want": ""
+        },
+        {
+            "name": "tls a string",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "krzysztof.ence.do",
+                    "allow_bridge": true,
+                    "bridge": "krzysztof.go.ence.do",
+                    "tls": "x"
+                }
+            },
+            "want": "host.tls.names"
+        },
+        {
+            "name": "tls a list",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "krzysztof.ence.do",
+                    "allow_bridge": true,
+                    "bridge": "krzysztof.go.ence.do",
+                    "tls": [
+                        "x"
+                    ]
+                }
+            },
+            "want": "host.tls.names"
+        },
+        {
+            "name": "tls null",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "krzysztof.ence.do",
+                    "allow_bridge": true,
+                    "bridge": "krzysztof.go.ence.do",
+                    "tls": null
+                }
+            },
+            "want": "host.tls.names"
+        },
+        {
+            "name": "tls no names",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "krzysztof.ence.do",
+                    "allow_bridge": true,
+                    "bridge": "krzysztof.go.ence.do",
+                    "tls": {
+                        "spki_sha256": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+                    }
+                }
+            },
+            "want": "host.tls.names"
+        },
+        {
+            "name": "tls names empty",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "krzysztof.ence.do",
+                    "allow_bridge": true,
+                    "bridge": "krzysztof.go.ence.do",
+                    "tls": {
+                        "names": []
+                    }
+                }
+            },
+            "want": ""
+        },
+        {
+            "name": "tls names empty object",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "krzysztof.ence.do",
+                    "allow_bridge": true,
+                    "bridge": "krzysztof.go.ence.do",
+                    "tls": {
+                        "names": []
+                    }
+                }
+            },
+            "want": ""
+        },
+        {
+            "name": "tls names object",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "krzysztof.ence.do",
+                    "allow_bridge": true,
+                    "bridge": "krzysztof.go.ence.do",
+                    "tls": {
+                        "names": {
+                            "a": "b"
+                        }
+                    }
+                }
+            },
+            "want": "host.tls.names"
+        },
+        {
+            "name": "tls nine names",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "krzysztof.ence.do",
+                    "allow_bridge": true,
+                    "bridge": "krzysztof.go.ence.do",
+                    "tls": {
+                        "names": [
+                            "a",
+                            "a",
+                            "a",
+                            "a",
+                            "a",
+                            "a",
+                            "a",
+                            "a",
+                            "a"
+                        ]
+                    }
+                }
+            },
+            "want": "host.tls.names"
+        },
+        {
+            "name": "tls eight names",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "krzysztof.ence.do",
+                    "allow_bridge": true,
+                    "bridge": "krzysztof.go.ence.do",
+                    "tls": {
+                        "names": [
+                            "a",
+                            "a",
+                            "a",
+                            "a",
+                            "a",
+                            "a",
+                            "a",
+                            "a"
+                        ]
+                    }
+                }
+            },
+            "want": ""
+        },
+        {
+            "name": "tls empty name",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "krzysztof.ence.do",
+                    "allow_bridge": true,
+                    "bridge": "krzysztof.go.ence.do",
+                    "tls": {
+                        "names": [
+                            ""
+                        ]
+                    }
+                }
+            },
+            "want": "host.tls.names"
+        },
+        {
+            "name": "tls number name",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "krzysztof.ence.do",
+                    "allow_bridge": true,
+                    "bridge": "krzysztof.go.ence.do",
+                    "tls": {
+                        "names": [
+                            1
+                        ]
+                    }
+                }
+            },
+            "want": "host.tls.names"
+        },
+        {
+            "name": "spki unpadded",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "krzysztof.ence.do",
+                    "allow_bridge": true,
+                    "bridge": "krzysztof.go.ence.do",
+                    "tls": {
+                        "names": [
+                            "a"
+                        ],
+                        "spki_sha256": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"
+                    }
+                }
+            },
+            "want": "host.tls.spki_sha256"
+        },
+        {
+            "name": "spki base64url",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "krzysztof.ence.do",
+                    "allow_bridge": true,
+                    "bridge": "krzysztof.go.ence.do",
+                    "tls": {
+                        "names": [
+                            "a"
+                        ],
+                        "spki_sha256": "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU="
+                    }
+                }
+            },
+            "want": "host.tls.spki_sha256"
+        },
+        {
+            "name": "spki 31 bytes",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "krzysztof.ence.do",
+                    "allow_bridge": true,
+                    "bridge": "krzysztof.go.ence.do",
+                    "tls": {
+                        "names": [
+                            "a"
+                        ],
+                        "spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+                    }
+                }
+            },
+            "want": "host.tls.spki_sha256"
+        },
+        {
+            "name": "spki a number",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "krzysztof.ence.do",
+                    "allow_bridge": true,
+                    "bridge": "krzysztof.go.ence.do",
+                    "tls": {
+                        "names": [
+                            "a"
+                        ],
+                        "spki_sha256": 5
+                    }
+                }
+            },
+            "want": "host.tls.spki_sha256"
+        },
+        {
+            "name": "spki null",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "krzysztof.ence.do",
+                    "allow_bridge": true,
+                    "bridge": "krzysztof.go.ence.do",
+                    "tls": {
+                        "names": [
+                            "a"
+                        ],
+                        "spki_sha256": null
+                    }
+                }
+            },
+            "want": "host.tls.spki_sha256"
+        },
+        {
+            "name": "spki non-canonical bits",
+            "body": {
+                "scope": [
+                    "host"
+                ],
+                "host": {
+                    "hostname": "krzysztof.ence.do",
+                    "allow_bridge": true,
+                    "bridge": "krzysztof.go.ence.do",
+                    "tls": {
+                        "names": [
+                            "a"
+                        ],
+                        "spki_sha256": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFV="
+                    }
+                }
+            },
+            "want": "host.tls.spki_sha256"
+        }
+    ]
+}
