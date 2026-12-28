@@ -78,7 +78,10 @@ type HemError struct {
 	Code    string
 	Status  int
 	Data    interface{}
+	Err     error // the cause of a network / timeout / aborted error, for errors.Is
 }
+
+func (e *HemError) Unwrap() error { return e.Err }
 
 func (e *HemError) Error() string {
 	// The device explains itself in the response body — which argument it did
@@ -365,7 +368,7 @@ func (c *Client) send(ctx context.Context, method, url string, body interface{},
 		case context.Canceled:
 			code = "aborted"
 		}
-		return 0, &HemError{Message: fmt.Sprintf("%s %s: %v", method, url, err), Code: code}
+		return 0, &HemError{Message: fmt.Sprintf("%s %s: %v", method, url, err), Code: code, Err: err}
 	}
 	defer resp.Body.Close()
 

@@ -7,7 +7,9 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -1250,4 +1252,21 @@ func TestTestExtAuth(t *testing.T) {
 	wantCode(t, err, "bad_input")
 	_, _, err = c.TestExtAuth(ctx, tok, "GONE", "")
 	wantCode(t, err, "http_409")
+}
+
+// The cause of a failed connection stays reachable: a caller tells "no route"
+// from "refused" with errors.Is.
+func TestNetworkErrorKeepsItsCause(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	_, err = NewClient("https://"+addr, Config{}).GetStatus(context.Background())
+	var he *HemError
+	var op *net.OpError
+	if !errors.As(err, &he) || he.Code != "network" || !errors.As(err, &op) || op.Op != "dial" {
+		t.Fatalf("%v", err)
+	}
 }
