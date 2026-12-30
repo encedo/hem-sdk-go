@@ -19,6 +19,13 @@
 // previous device boot are dropped: before a cached one is used, at most every
 // 10 s, the SDK reads the spk of a login challenge, which the device makes
 // anew at every power-up.
+//
+// Attestation: Client.Attest asks the device for a token signed by its device
+// key. PrepareAttestation / VerifyAttestation check it locally, with the
+// proof of possession of the attested key; VerifyDeviceCertificate ties the
+// device key to the Encedo PKI; AttestService asks attest.encedo.com, whose
+// challenge mode (AttestService.Challenge) checks the PoP algorithms the Go
+// standard library lacks.
 package hem
 
 import (
@@ -648,6 +655,9 @@ var requiredScopes = map[string][]string{
 	"CipherDecrypt": {useScope},
 	"CipherWrap":    {useScope},
 	"CipherUnwrap":  {useScope},
+	"HpkeSeal":      {useScope},
+	"HpkeOpen":      {useScope},
+	"Attest":        {useScope}, // with a KID only; without one any token serves
 }
 
 // RequiredScopes returns the scopes the device accepts for the Client method
